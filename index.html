@@ -1,0 +1,1063 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mô phỏng dung lượng Ceph</title>
+<meta name="claude:search" content="Trình mô phỏng tương tác cho cụm Ceph (Proxmox): chọn số node, ổ đĩa, kiểu bảo vệ bản sao hoặc erasure coding, kéo lượng dữ liệu rồi bấm làm hỏng node hay ổ đĩa để xem PG degraded, recovery, backfill_toofull và cảnh báo nearfull diễn ra theo thời gian. Giao diện kiểu phòng điều khiển với dải node, bản đồ PG, nhật ký health, kịch bản hướng dẫn và biểu đồ dự báo. Còn gọi là Ceph capacity calculator, PG failure simulator.">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Inter+Tight:wght@600;700&family=Inter:wght@400;500;600&display=swap" rel="stylesheet">
+<style>
+:root{color-scheme:light dark;
+--bg:light-dark(#d5dbe0,#16191c);--card:light-dark(#ffffff,#1f2327);--ink:light-dark(#0b0d0f,#eef1f3);--mute:light-dark(#4a545e,#a0aab4);
+--line:light-dark(#bcc4cb,#363c42);--soft:light-dark(#eef1f3,#272c31);--disp:#0b0d0f;--dink:#f3f5f6;
+--red:light-dark(#d01e13,#ff5a4c);--redF:#e8251a;--amb:light-dark(#8a5200,#f3b453);--ambF:light-dark(#f2a93b,#d38b1d);
+--blue:light-dark(#1c58d2,#82adff);--blueF:light-dark(#3b78ee,#4479e0);--ok:light-dark(#5d6873,#7d8892);
+--hd:"Inter Tight",Inter,system-ui,"Segoe UI",sans-serif}
+:root[data-theme=light]{color-scheme:light}:root[data-theme=dark]{color-scheme:dark}
+*{box-sizing:border-box;min-width:0}
+html,body{margin:0}
+html{scroll-padding-top:16px}
+body{background:var(--bg);color:var(--ink);font:16px/1.55 Inter,system-ui,"Segoe UI",sans-serif;overflow-x:clip}
+h1,h2,h3{font-family:var(--hd);line-height:1.08;margin:0}
+h1{font-size:clamp(24px,3.2vw,34px);font-weight:700}
+h2{font-size:clamp(22px,2.6vw,30px);font-weight:700}
+h3{font-size:18px;font-weight:600}
+p{margin:0}
+a{color:inherit;text-underline-offset:3px}
+button,input,select{font:inherit;color:inherit}
+button{cursor:pointer}
+:focus-visible{outline:3px solid var(--blue);outline-offset:2px}
+.wrap{max-width:1240px;margin:0 auto}
+.band{padding:clamp(20px,3vw,40px) max(4vw,16px)}
+.band+.band{padding-top:0}
+.small{font-size:14px}.mute{color:var(--mute)}.num{font-variant-numeric:tabular-nums}
+.card{background:var(--card);border-radius:14px;padding:clamp(14px,2vw,22px)}
+.row{display:flex;flex-wrap:wrap;gap:10px;align-items:center}
+.sp{flex:1}
+.lede{max-width:68ch;margin-top:6px;color:var(--mute)}
+/* header */
+header .wrap{display:flex;flex-wrap:wrap;gap:12px 18px;align-items:center}
+.pill{font:600 15px/1 var(--hd);padding:10px 14px;border-radius:99px;background:var(--disp);color:var(--dink);white-space:nowrap}
+.pill[data-s=WARN]{background:var(--ambF);color:#1b1200}
+.pill[data-s=ERR]{background:var(--redF);color:#fff}
+.btn{min-height:44px;padding:8px 14px;border-radius:10px;border:1px solid var(--line);background:var(--card);font-weight:500;white-space:nowrap}
+.btn:hover{background:var(--soft)}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.btn.pri{background:var(--disp);color:var(--dink);border-color:var(--disp)}
+.btn.red{background:var(--redF);border-color:var(--redF);color:#fff}
+.btn.sm{min-height:36px;padding:4px 10px;font-size:14px}
+.chips{display:flex;gap:8px;overflow-x:auto;padding-bottom:4px;scrollbar-width:thin}
+.chip{flex:none;min-height:44px;padding:8px 14px;border-radius:99px;border:1px solid var(--line);background:var(--card);font-weight:500}
+.chip[aria-pressed=true]{background:var(--disp);color:var(--dink);border-color:var(--disp)}
+/* setup */
+.setup{display:grid;grid-template-columns:repeat(auto-fit,minmax(150px,1fr));gap:12px;margin-top:14px}
+.fld{display:grid;gap:4px;font-size:14px;color:var(--mute)}
+.fld b{color:var(--ink);font-weight:600}
+.fld input,.fld select{min-height:44px;font-size:16px;padding:6px 10px;border-radius:10px;border:1px solid var(--line);background:var(--card);width:100%}
+details.adv{margin-top:12px}
+details.adv summary{cursor:pointer;font-weight:600;min-height:44px;display:flex;align-items:center}
+.hint{font-size:14px;color:var(--mute);margin-top:6px}
+/* main */
+.main{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:980px){.main{grid-template-columns:minmax(0,4fr) minmax(0,6fr)}}
+.read{display:grid;gap:14px;align-content:start}
+.verdict{background:var(--disp);color:var(--dink);border-radius:16px;padding:clamp(16px,2.4vw,26px);display:grid;gap:10px}
+.verdict[data-t=warn]{background:var(--ambF);color:#1b1200}
+.verdict[data-t=bad]{background:var(--redF);color:#fff}
+.verdict .tag{font:600 14px/1 var(--hd);opacity:.85}
+.verdict h2{font-size:clamp(22px,2.4vw,30px)}
+.verdict dl{margin:0;display:grid;gap:8px}
+.verdict dt{font-weight:600;font-size:14px;opacity:.8}
+.verdict dd{margin:0}
+/* gauge */
+.gauge{position:relative;margin:50px 0 30px}
+.tick.up2{top:-44px}.tick.up2 span{top:0}
+.gbar{position:relative;height:34px;border-radius:8px;background:var(--soft);overflow:hidden;border:1px solid var(--line)}
+.gbar i{position:absolute;inset:0 auto 0 0;display:block}
+.gfill{background:var(--ink)}
+.gfill.w{background:var(--ambF)}.gfill.b{background:var(--redF)}
+.gzone{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--redF) 26%,transparent) 0 6px,transparent 6px 12px)}
+.tick{position:absolute;top:-24px;bottom:-24px;width:0;border-left:2px solid var(--ink);pointer-events:none}
+.tick span{position:absolute;font-size:13px;line-height:1.1;white-space:nowrap;transform:translateX(-50%);color:var(--mute)}
+.tick.up span{top:0}.tick.dn span{bottom:0}
+.tick.r{border-color:var(--red)}.tick.r span{color:var(--red)}
+.tick.a{border-color:var(--amb);border-left-style:dashed}.tick.a span{color:var(--amb)}
+.tick.k{border-left-style:dotted}
+.slide{display:grid;gap:6px}
+.slide input{width:100%;height:44px;accent-color:var(--redF)}
+.big{font:700 clamp(30px,4vw,44px)/1 var(--hd)}
+.figs{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,200px),1fr));gap:10px;margin-top:16px}
+.fig{background:var(--card);border-radius:12px;padding:12px 14px}
+.fig .v{font:700 24px/1.1 var(--hd);margin-top:4px}
+.fig .k{font-size:14px;color:var(--mute)}
+/* strips */
+.strips{display:grid;gap:8px;align-content:start}
+.strip{display:grid;grid-template-columns:118px minmax(0,1fr);background:var(--card);border-radius:12px;overflow:hidden;border:2px solid transparent}
+.strip.down{border-color:var(--redF)}
+.sname{background:var(--soft);padding:10px 12px;display:grid;align-content:center;gap:2px}
+.sname b{font:700 18px/1.1 var(--hd)}
+.sname span{font-size:13px;color:var(--mute)}
+.strip.down .sname{background:var(--redF);color:#fff}.strip.down .sname span{color:#fff}
+.sbody{padding:10px 12px;display:grid;gap:8px}
+.disks{display:flex;flex-wrap:wrap;gap:5px}
+.osd{position:relative;width:24px;height:38px;border-radius:4px;border:1px solid var(--line);background:var(--soft);padding:0;overflow:hidden}
+.osd i{position:absolute;left:0;right:0;bottom:0;background:var(--ink);transition:height .25s}
+.osd.w i{background:var(--ambF)}.osd.b i{background:var(--redF)}
+.osd.dn{border-color:var(--redF);background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--redF) 45%,transparent) 0 4px,transparent 4px 8px)}
+.osd.dn i{opacity:.35}
+.osd.out{border-style:dashed}
+.osd.rm{border:2px dashed var(--blue);background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--blue) 26%,transparent) 0 4px,transparent 4px 8px)}
+.osd.rm i{opacity:.55}
+.strip.rm{border-color:var(--blue);border-style:dashed}
+.help.note{color:var(--red);font-weight:600}
+.addn:disabled{opacity:.6;cursor:not-allowed}
+.osd.hl{outline:3px solid var(--blue);outline-offset:1px}
+.osd:hover{border-color:var(--ink)}
+.cap{position:relative;height:14px;border-radius:4px;background:var(--soft);overflow:hidden}
+.cap i{position:absolute;inset:0 auto 0 0}
+.cap .c{background:var(--ink);z-index:2;transition:width .25s}
+.cap .c.w{background:var(--ambF)}.cap .c.b{background:var(--redF)}
+.cap .p{z-index:1;background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--blueF) 60%,transparent) 0 4px,color-mix(in srgb,var(--blueF) 22%,transparent) 4px 8px)}
+.cap .p.b{background:repeating-linear-gradient(135deg,color-mix(in srgb,var(--redF) 70%,transparent) 0 4px,color-mix(in srgb,var(--redF) 25%,transparent) 4px 8px)}
+.cap u{position:absolute;top:0;bottom:0;width:0;border-left:2px solid var(--mute);z-index:3}
+.sline{display:flex;flex-wrap:wrap;gap:4px 12px;font-size:14px;color:var(--mute);align-items:center}
+.sline b{color:var(--ink)}
+.sline .sp{min-width:8px}
+.sact{display:flex;gap:6px;flex-wrap:wrap}
+.addn{border:2px dashed var(--line);background:transparent;border-radius:12px;min-height:48px;font-weight:600;color:var(--mute)}
+.addn:hover{color:var(--ink);border-color:var(--ink)}
+.help{font-size:14px;color:var(--mute)}
+/* timeline */
+.tl{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:980px){.tl{grid-template-columns:minmax(0,5fr) minmax(0,7fr)}}
+.phases{display:grid;grid-template-columns:repeat(4,minmax(0,1fr));gap:6px;margin:14px 0}
+.ph{border-top:6px solid var(--line);padding-top:8px;font-size:14px;color:var(--mute)}
+.ph b{display:block;color:var(--ink);font-family:var(--hd);font-size:15px}
+.ph[data-s=done]{border-color:var(--ink)}
+.ph[data-s=now]{border-color:var(--blueF)}.ph[data-s=now] b{color:var(--blue)}
+.ph[data-s=bad]{border-color:var(--redF)}.ph[data-s=bad] b{color:var(--red)}
+.ph[data-s=skip]{opacity:.55}
+.prog{height:12px;border-radius:6px;background:var(--soft);overflow:hidden;margin:8px 0 4px}
+.prog i{display:block;height:100%;background:var(--blueF);transition:width .2s}
+.prog.b i{background:var(--redF)}
+.clock{font:700 26px/1 var(--hd)}
+.sw{display:inline-flex;align-items:center;gap:10px;min-height:44px;cursor:pointer;font-weight:500}
+.sw input{width:22px;height:22px;accent-color:var(--redF)}
+.log{margin-top:12px;background:var(--disp);color:var(--dink);border-radius:12px;padding:12px 14px;font:13px/1.5 ui-monospace,Consolas,monospace;max-height:280px;overflow:auto}
+.log div{white-space:pre-wrap;overflow-wrap:anywhere}
+.log .WRN{color:#ffc061}.log .ERR{color:#ff7a6e}.log .INF{color:#c9d2da}.log .t{color:#7f8a94}
+.hc{display:grid;gap:6px;margin-top:10px}
+.hc div{font-size:14px;padding:8px 10px;border-radius:8px;background:var(--soft);border-left:5px solid var(--ambF)}
+.hc div.ERR{border-left-color:var(--redF)}
+.hc code{font-weight:600}
+/* scenario */
+.scen{display:grid;gap:12px}
+.sbox{background:var(--soft);border-radius:12px;padding:14px;display:grid;gap:10px}
+.steps{display:flex;gap:6px;flex-wrap:wrap}
+.steps i{width:28px;height:8px;border-radius:4px;background:var(--line)}
+.steps i.on{background:var(--ink)}
+.coach{position:fixed;left:12px;right:12px;bottom:12px;z-index:20;max-width:760px;margin:0 auto;background:var(--disp);color:var(--dink);border-radius:16px;padding:14px 16px;display:grid;gap:8px;box-shadow:0 12px 32px rgb(0 0 0/.35);max-height:60vh;overflow:auto}
+.coach[hidden]{display:none}
+.coach .btn{background:transparent;color:var(--dink);border-color:#4a525a}
+.coach .btn:hover{background:#22272c}
+.coach .btn.pri{background:var(--dink);color:var(--disp);border-color:var(--dink)}
+.coach .steps i{background:#3a4249}.coach .steps i.on{background:var(--dink)}
+.coach .vt{color:#ffc061}
+body.coaching{padding-bottom:260px}
+/* pg */
+.pgw{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:980px){.pgw{grid-template-columns:minmax(0,7fr) minmax(0,5fr)}}
+.pgmap{display:grid;grid-template-columns:repeat(auto-fill,minmax(18px,1fr));gap:4px}
+.pg{aspect-ratio:1;border-radius:3px;border:0;padding:0;background:var(--ok);opacity:.55}
+.pg.move{background:var(--blueF);opacity:.6}
+.pg.deg{background:var(--ambF);opacity:1}
+.pg.rec{background:var(--blueF);opacity:1}
+.pg.full{background:repeating-linear-gradient(135deg,var(--redF) 0 3px,var(--ambF) 3px 6px);opacity:1}
+.pg.inact{background:var(--redF);opacity:1}
+.pg.down{background:var(--disp);opacity:1;box-shadow:inset 0 0 0 2px var(--redF)}
+.pg.sel{outline:3px solid var(--blue);outline-offset:1px}
+.bars{display:grid;gap:8px}
+.bar{display:grid;grid-template-columns:minmax(0,1fr) 64px;gap:4px 10px;font-size:14px;align-items:center}
+.bar .tr{grid-column:1/-1;height:10px;background:var(--soft);border-radius:5px;overflow:hidden}
+.bar .tr i{display:block;height:100%}
+.sw8{display:inline-block;width:12px;height:12px;border-radius:3px;margin-right:6px;vertical-align:-1px}
+.pginfo{margin-top:12px;font-size:15px}
+/* planner */
+.plan{display:grid;gap:16px;grid-template-columns:minmax(0,1fr)}
+@media(min-width:980px){.plan{grid-template-columns:minmax(0,7fr) minmax(0,5fr)}}
+#chart{width:100%;height:280px;display:block}
+.cmp{display:grid;gap:10px}
+.ci{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:2px 10px;font-size:14px;padding:8px 10px;border-radius:10px}
+.ci.on{background:var(--soft);box-shadow:inset 3px 0 0 var(--ink)}
+.ci .tr{grid-column:1/-1;height:12px;background:var(--soft);border-radius:6px;overflow:hidden}
+.ci.on .tr{background:var(--card)}
+.ci .tr i{display:block;height:100%;background:var(--ink)}
+.ci .tr i.x{background:var(--line)}
+.advice{margin-top:12px;padding:14px;border-radius:12px;background:var(--disp);color:var(--dink)}
+.advice b{font-family:var(--hd)}
+/* glossary */
+.gl{display:grid;gap:10px 24px;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));margin-top:14px}
+.gl div{font-size:15px}
+.gl b{font-family:var(--hd)}
+footer{padding-bottom:40px}
+.refs{display:flex;flex-wrap:wrap;gap:8px 18px;font-size:14px}
+@media(max-width:600px){.strip{grid-template-columns:minmax(0,1fr)}.sname{grid-auto-flow:column;justify-content:space-between}.phases{grid-template-columns:repeat(2,minmax(0,1fr))}.figs .v{font-size:20px}}
+@media(prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<header class="band"><div class="wrap">
+  <div><h1>Mô phỏng dung lượng Ceph</h1>
+  <p class="lede">Bấm “Tắt node” hoặc bấm vào một ô ổ đĩa để gây sự cố, rồi xem Ceph xử lý: degraded → chờ OUT → backfill → ổn định. Thêm hay rút ổ, node cũng chạy backfill như thật. Mọi con số tính theo cụm của bạn.</p></div>
+  <span class="sp"></span>
+  <span class="pill" id="health" data-s="OK">HEALTH_OK</span>
+  <button class="btn" id="to-scen">Kịch bản hướng dẫn</button>
+  <button class="btn" id="undo" title="Ctrl+Z">Hoàn tác</button>
+  <button class="btn" id="heal">Sửa hết sự cố</button>
+</div></header>
+
+<section class="band" id="setup"><div class="wrap card">
+  <div class="row"><h3>Cụm của bạn</h3><span class="sp"></span><span class="small mute">Mẫu có sẵn</span></div>
+  <div class="chips" id="presets" style="margin-top:8px"></div>
+  <div class="setup">
+    <label class="fld"><b>Số node</b><input id="f-nodes" type="number" min="2" max="12" step="1"></label>
+    <label class="fld"><b>Ổ (OSD) mỗi node</b><input id="f-osd" type="number" min="1" max="24" step="1"></label>
+    <label class="fld"><b>Dung lượng mỗi ổ (TB)</b><input id="f-tb" type="number" min="0.1" max="30" step="0.01"></label>
+    <label class="fld"><b>Kiểu bảo vệ</b><select id="f-prot">
+      <option value="r3">3 bản sao (size 3)</option><option value="r2">2 bản sao (size 2)</option>
+      <option value="e21">Erasure coding 2+1</option><option value="e42">Erasure coding 4+2</option><option value="e83">Erasure coding 8+3</option></select></label>
+    <label class="fld"><b>min_size</b><select id="f-min"></select></label>
+  </div>
+  <details class="adv"><summary>Nâng cao: ngưỡng đầy, failure domain, tốc độ recovery</summary>
+    <div class="setup">
+      <label class="fld"><b>Failure domain</b><select id="f-fd"><option value="host">host (khuyến nghị)</option><option value="osd">osd (rủi ro)</option></select></label>
+      <label class="fld"><b>nearfull_ratio</b><input id="f-near" type="number" min="0.5" max="0.99" step="0.01"></label>
+      <label class="fld"><b>backfillfull_ratio</b><input id="f-bf" type="number" min="0.5" max="0.99" step="0.01"></label>
+      <label class="fld"><b>full_ratio</b><input id="f-full" type="number" min="0.5" max="0.99" step="0.01"></label>
+      <label class="fld"><b>Loại ổ</b><select id="f-disk"><option value="hdd">HDD</option><option value="ssd">SSD SATA</option><option value="nvme">NVMe</option></select></label>
+      <label class="fld"><b>Mạng cluster</b><select id="f-net"><option value="1">1 GbE</option><option value="10">10 GbE</option><option value="25">25 GbE</option><option value="100">100 GbE</option></select></label>
+      <label class="fld"><b>Chờ trước khi OUT (giây)</b><input id="f-downout" type="number" min="0" max="7200" step="60"></label>
+      <label class="fld"><b>mon_osd_min_in_ratio</b><input id="f-minin" type="number" min="0" max="1.01" step="0.05"></label>
+      <label class="fld"><b>Số PG mẫu hiển thị</b><select id="f-pgs"><option>64</option><option>128</option><option>256</option></select></label>
+    </div>
+    <p class="hint">Mặc định của Ceph: nearfull 0,85 · backfillfull 0,90 · full 0,95 · mon_osd_down_out_interval 600 giây · mon_osd_min_in_ratio 0,75. Tốc độ recovery chỉ là ước lượng thô (phụ thuộc mClock, osd_max_backfills, tải máy ảo).</p>
+  </details>
+</div></section>
+
+<section class="band" id="cluster"><div class="wrap main">
+  <div class="read">
+    <div class="verdict" id="verdict" data-t="ok" aria-live="polite">
+      <span class="tag" id="v-tag">Tình trạng</span>
+      <h2 id="v-title">Đang tải…</h2>
+      <dl><dt>Chuyện gì đang xảy ra</dt><dd id="v-what">—</dd><dt>Nên làm gì</dt><dd id="v-todo">—</dd></dl>
+    </div>
+    <div class="card">
+      <div class="row"><div><div class="small mute">Dữ liệu đang lưu (logic, trước khi nhân bản sao)</div><div class="big num" id="d-val">—</div></div><span class="sp"></span><div class="small mute num" id="d-pct"></div></div>
+      <div class="gauge" id="gauge"></div>
+      <div class="slide"><label for="data" class="small mute">Kéo để thay đổi lượng dữ liệu</label><input id="data" type="range" min="0" step="0.01"></div>
+      <p class="small mute" id="g-note"></p>
+    </div>
+  </div>
+  <div>
+    <div class="row" style="margin-bottom:10px"><h3>Các node trong cụm</h3><span class="sp"></span><span class="help" id="s-help" aria-live="polite">Bấm vào ô ổ để làm hỏng hoặc sửa; “+ ổ”, “− ổ” để thêm hoặc rút ổ</span></div>
+    <div class="strips" id="strips"></div>
+  </div>
+</div><div class="wrap figs" id="figs"></div></section>
+
+<section class="band" id="pgs"><div class="wrap card">
+  <div class="row"><h2>Bản đồ PG</h2><span class="sp"></span><span class="small mute num" id="pg-sum"></span></div>
+  <p class="lede">Mỗi ô là một placement group mẫu. Bấm vào ô để xem các bản của nó nằm trên ổ nào; các ổ đó được viền xanh ở dải node phía trên.</p>
+  <div class="pgw" style="margin-top:14px">
+    <div><div class="pgmap" id="pgmap"></div><div class="pginfo" id="pginfo">Chưa chọn PG nào.</div></div>
+    <div class="bars" id="pgbars"></div>
+  </div>
+</div></section>
+
+<section class="band" id="incident"><div class="wrap tl">
+  <div class="card scen">
+    <h2>Kịch bản hướng dẫn</h2>
+    <p class="mute">Chọn một tình huống rồi bấm “Bước tiếp”. Mỗi bước nói Ceph đang làm gì và vì sao.</p>
+    <div class="chips" id="scen-list" style="flex-wrap:wrap"></div>
+    <p class="small mute">Khi chạy kịch bản, khung hướng dẫn nổi ở cuối màn hình; dùng phím ← → để chuyển bước.</p>
+  </div>
+  <div class="card">
+    <div class="row"><h2>Sự cố và phục hồi</h2><span class="sp"></span><span class="clock num" id="clock">T+00:00</span></div>
+    <div class="phases" id="phases"></div>
+    <div id="rec"></div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn pri" id="play">Chạy thời gian</button>
+      <select class="btn" id="speed" aria-label="Tốc độ thời gian"><option value="0">Tốc độ tự động</option><option value="60">1 giây = 1 phút</option><option value="600">1 giây = 10 phút</option><option value="3600">1 giây = 1 giờ</option></select>
+      <button class="btn" id="adv">+10 phút</button>
+      <button class="btn" id="settle">Tua đến khi ổn định</button>
+      <label class="sw"><input type="checkbox" id="noout">Cờ noout (bảo trì)</label>
+    </div>
+    <div class="hc" id="hc"></div>
+    <div class="log num" id="log" aria-label="Nhật ký sự kiện kiểu ceph -w"></div>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap card">
+  <div class="row" style="align-items:end"><div><h2>Dự báo và lập kế hoạch</h2><p class="lede">Khi nào cụm hết an toàn, và cần mua thêm gì.</p></div><span class="sp"></span>
+    <label class="fld" style="width:220px"><b>Tăng trưởng (TB/tháng)</b><input id="growth" type="number" min="0" max="200" step="0.1"></label></div>
+  <div class="plan" style="margin-top:14px">
+    <div><h3 id="fc-title">—</h3><svg id="chart" role="img" aria-label="Biểu đồ dự báo dung lượng 24 tháng"></svg><p class="small mute" id="fc-note"></p></div>
+    <div><h3>Cùng phần cứng, khác kiểu bảo vệ</h3><p class="small mute" style="margin:4px 0 10px">Dữ liệu tối đa mà vẫn tự phục hồi được sau khi mất node lớn nhất (các OSD còn lại ≤ nearfull sau recovery).</p><div class="cmp" id="cmp"></div><div class="advice" id="advice"></div></div>
+  </div>
+</div></section>
+
+<section class="band"><div class="wrap card">
+  <h2>Thuật ngữ trong một phút</h2>
+  <div class="gl">
+    <div><b>OSD</b> — tiến trình quản lý một ổ đĩa; dữ liệu của Ceph nằm trên các OSD.</div>
+    <div><b>PG</b> — placement group, nhóm đối tượng; mỗi PG có size bản (hoặc k+m mảnh) đặt trên các OSD khác nhau.</div>
+    <div><b>size / min_size</b> — số bản mong muốn / số bản tối thiểu để còn đọc ghi. Dưới min_size, PG dừng I/O để bảo vệ dữ liệu.</div>
+    <div><b>Failure domain</b> — đơn vị không được giữ 2 bản của cùng một PG, thường là host: mất 1 host chỉ mất tối đa 1 bản.</div>
+    <div><b>down / out</b> — down: OSD không phản hồi. out: Ceph thôi đặt dữ liệu lên OSD và tạo lại bản ở nơi khác (mặc định sau 600 giây down).</div>
+    <div><b>degraded / undersized</b> — PG thiếu bản nhưng vẫn phục vụ nếu còn ít nhất min_size bản.</div>
+    <div><b>backfill / recovery</b> — chép lại toàn bộ bản còn thiếu sang OSD mới / bắt kịp thay đổi khi OSD quay lại sớm.</div>
+    <div><b>nearfull · backfillfull · full</b> — 85% cảnh báo · 90% OSD từ chối nhận backfill (backfill_toofull) · 95% chặn ghi.</div>
+    <div><b>Erasure coding k+m</b> — chia dữ liệu thành k mảnh và m mảnh chẵn lẻ; chịu mất m mảnh, tốn ít dung lượng hơn bản sao.</div>
+    <div><b>MAX AVAIL</b> — trong ceph df: còn ghi thêm được bao nhiêu trước khi OSD đầy nhất chạm full_ratio.</div>
+    <div><b>noout</b> — cờ bảo trì: OSD down sẽ không bị đánh dấu out, tránh chép dữ liệu vô ích khi reboot node.</div>
+    <div><b>remapped</b> — PG vẫn đủ bản nhưng CRUSH đã chọn chỗ mới (khi thêm hoặc rút ổ); dữ liệu đang được chép sang.</div>
+    <div><b>Rút ổ đúng cách</b> — ceph osd out trước, chờ backfill chuyển hết dữ liệu, rồi mới purge và tháo ổ. PG luôn đủ bản, khác với khi ổ hỏng.</div>
+    <div><b>mon_osd_min_in_ratio</b> — Ceph không tự đánh dấu out thêm khi tỷ lệ OSD còn “in” đã dưới 0,75.</div>
+  </div>
+</div></section>
+
+<footer class="band"><div class="wrap">
+  <p class="small mute">Mô hình đơn giản hóa: dữ liệu chia theo trọng số như khi balancer đã cân bằng, PG đặt bằng thuật toán kiểu straw2 với hash cố định, tốc độ recovery là ước lượng. Dùng để học và lập kế hoạch, không thay cho số liệu thật từ <code>ceph df</code> và <code>ceph osd df</code>.</p>
+  <div class="refs" style="margin-top:10px">
+    <a href="https://docs.ceph.com/en/latest/rados/operations/health-checks/">Ceph health checks</a>
+    <a href="https://docs.ceph.com/en/latest/rados/configuration/mon-osd-interaction/">Monitor/OSD interaction</a>
+    <a href="https://docs.ceph.com/en/latest/rados/operations/monitoring-osd-pg/">Monitoring OSDs and PGs</a>
+    <a href="https://florian.ca/ceph-calculator/">Ceph safely available storage calculator</a>
+    <a href="https://github.com/xvillaneau/CRUSHsim">CRUSHsim</a>
+  </div>
+</div></footer>
+
+<div class="coach" id="coach" hidden role="region" aria-label="Kịch bản hướng dẫn" aria-live="polite">
+  <div class="row"><b id="scen-title"></b><span class="sp"></span><span class="small num" id="scen-n"></span></div>
+  <div class="steps" id="scen-steps"></div>
+  <p id="scen-text"></p>
+  <p class="small vt" id="scen-v"></p>
+  <div class="row"><button class="btn" id="scen-prev">Quay lại</button><button class="btn pri" id="scen-next">Bước tiếp</button><span class="sp"></span><button class="btn" id="scen-stop">Thoát</button></div>
+</div>
+<script>
+{
+/* ================= ENGINE ================= */
+const $=s=>document.querySelector(s);
+const EPS=1e-9;
+const sum=a=>a.reduce((x,y)=>x+y,0);
+const nf=(n,d=1)=>(Number.isFinite(n)?n:0).toLocaleString('vi-VN',{minimumFractionDigits:d,maximumFractionDigits:d});
+const tbf=(n,d)=>nf(n,d??(Math.abs(n)>=100?0:Math.abs(n)>=10?1:2))+' TB';
+const pct=x=>nf(x*100,0)+'%';
+const RATE={hdd:60,ssd:250,nvme:600};        // MB/s ghi backfill mỗi OSD (ước lượng)
+const NIC={1:115,10:1150,25:2900,100:11000};  // MB/s mỗi node
+const PROT={r3:{ec:0,n:3,min:2,lab:'3 bản sao'},r2:{ec:0,n:2,min:1,lab:'2 bản sao'},e21:{ec:1,k:2,m:1,lab:'EC 2+1'},e42:{ec:1,k:4,m:2,lab:'EC 4+2'},e83:{ec:1,k:8,m:3,lab:'EC 8+3'}};
+const DEF={prot:'r3',min:2,fd:'host',near:.85,bf:.9,full:.95,disk:'ssd',net:10,downOut:600,minIn:.75,pgs:128,growth:.5};
+const uni=(n,o,tb)=>Array.from({length:n},()=>Array(o).fill(tb));
+const PRESETS=[
+  {id:'p3',lab:'3 node · 4×1,92 TB',nodes:uni(3,4,1.92),data:4.5,growth:.2},
+  {id:'p4',lab:'4 node · 8×1,8 TB SSD',nodes:uni(4,8,1.8),data:12,growth:.5},
+  {id:'p5',lab:'5 node · 8×1,8 TB SSD',nodes:uni(5,8,1.8),data:12,growth:.5},
+  {id:'p6',lab:'6 node HDD · EC 4+2',nodes:uni(6,12,8),data:150,prot:'e42',min:5,disk:'hdd',net:25,growth:6},
+  {id:'mix',lab:'4 node lệch dung lượng',nodes:[Array(8).fill(1.92),Array(8).fill(1.92),Array(8).fill(3.84),Array(4).fill(1.92)],data:14,growth:.5}
+];
+let S,R,H=[],selPG=-1,scen=null,raf=0,lastTs=0,lastDraw=0;
+const nm=n=>'pve'+(n+1);
+
+function pool(s=S){const p=PROT[s.prot];return p.ec?{ec:1,N:p.k+p.m,K:p.k,M:s.min,U:1/p.k,k:p.k,m:p.m,lab:p.lab}:{ec:0,N:p.n,K:1,M:s.min,U:1,lab:p.lab};}
+function hash(a,b,c){let x=Math.imul(a+1,0x9E3779B1)^Math.imul(b+7,0x85EBCA77)^Math.imul(c+13,0xC2B2AE3D);x^=x>>>16;x=Math.imul(x,0x7feb352d);x^=x>>>15;x=Math.imul(x,0x846ca68b);x^=x>>>16;return((x>>>0)+1)/4294967297;}
+function osdList(s){const L=[];s.nodes.forEach((a,n)=>a.forEach(tb=>L.push({i:L.length,n,tb})));return L;}
+
+/* nhóm theo failure domain */
+function groups(mask,s=S,O=R.osd){
+  if(s.fd==='osd')return O.filter((o,i)=>mask[i]&&o.tb>0).map(o=>({ids:[o.i],cap:o.tb,n:o.n}));
+  const g=new Map();
+  O.forEach((o,i)=>{if(!mask[i]||o.tb<=0)return;if(!g.has(o.n))g.set(o.n,{ids:[],cap:0,n:o.n});const e=g.get(o.n);e.ids.push(o.i);e.cap+=o.tb;});
+  return[...g.values()];
+}
+/* chia nước: mỗi nhóm tối đa "unit" (1 bản/1 mảnh của mỗi PG) */
+function wfill(caps,unit,total){
+  const s=caps.map(()=>0);let free=caps.map((c,i)=>i),rem=total;
+  for(let it=0;it<=caps.length&&free.length&&rem>EPS;it++){
+    const C=sum(free.map(i=>caps[i]));if(C<=0)break;
+    const lam=rem/C,over=free.filter(i=>lam*caps[i]>unit+EPS);
+    if(!over.length){free.forEach(i=>s[i]=lam*caps[i]);break;}
+    over.forEach(i=>{s[i]=unit;rem-=unit});free=free.filter(i=>!over.includes(i));
+  }
+  return s;
+}
+function targets(mask,D,s=S,O=R.osd){
+  const P=pool(s),G=groups(mask,s,O),t=O.map(()=>0);
+  if(!G.length)return t;
+  const unit=P.U*D,n=Math.min(P.N,G.length),sh=wfill(G.map(g=>g.cap),unit,n*unit);
+  G.forEach((g,j)=>g.ids.forEach(i=>t[i]=sh[j]*O[i].tb/g.cap));
+  return t;
+}
+function beta(mask,s=S,O=R.osd){const t=targets(mask,1,s,O);let b=0;O.forEach((o,i)=>{if(mask[i]&&o.tb>0)b=Math.max(b,t[i]/o.tb)});return b;}
+function dmax(mask,r,s=S,O=R.osd){const b=beta(mask,s,O);return b>0?r/b:0;}
+/* mức an toàn N+1: sau khi mất node (hoặc ổ lớn nhất của 1 node) tệ nhất và recovery xong */
+function safeN1(s=S,O=osdList(s),mask=O.map(()=>true)){
+  const P=pool(s);let wb=beta(mask,s,O),worst=null,noDom=false;
+  for(const n of[...new Set(O.map(o=>o.n))]){
+    const ids=O.filter(o=>o.n===n&&mask[o.i]).map(o=>o.i);if(!ids.length)continue;
+    const m1=mask.slice();ids.forEach(i=>m1[i]=false);
+    if(groups(m1,s,O).length<P.N)noDom=true;
+    const b=beta(m1,s,O);if(b>wb+EPS){wb=b;worst={t:'node',n};}
+    if(ids.length>1){const big=ids.reduce((a,i)=>O[i].tb>O[a].tb?i:a,ids[0]);const m2=mask.slice();m2[big]=false;const b2=beta(m2,s,O);if(b2>wb+EPS){wb=b2;worst={t:'osd',n,i:big};}}
+  }
+  return{b:wb,near:wb>0?s.near/wb:0,bf:wb>0?s.bf/wb:0,worst,noDom};
+}
+/* CRUSH kiểu straw2: chọn N host khác nhau rồi 1 OSD trong host */
+/* băm theo id OSD cố định (như Ceph), nên thêm hay gỡ một ổ không xáo trộn PG của ổ khác */
+function mapPG(pg,mask){
+  const P=pool(),G=groups(mask),O=R.osd,out=[],used=new Set();
+  for(let r=0;r<P.N;r++){
+    let bg=null,bd=-Infinity;
+    for(const g of G){const key=S.fd==='osd'?O[g.ids[0]].id:g.n;if(used.has(key))continue;const d=Math.log(hash(pg,1000+key,r))/g.cap;if(d>bd){bd=d;bg=g;}}
+    if(!bg)break;used.add(S.fd==='osd'?O[bg.ids[0]].id:bg.n);
+    let bo=bg.ids[0],od=-Infinity;for(const o of bg.ids){const d=Math.log(hash(pg,O[o].id,77))/O[o].tb;if(d>od){od=d;bo=o;}}
+    out.push(bo);
+  }
+  return out;
+}
+function boot(){
+  const O=osdList(S).map(o=>({...o,id:o.i,up:true,in:true,dAt:null,blk:false,rm:false}));
+  R={t:0,play:false,spd:R?R.spd:0,noout:false,osd:O,ep:1,log:[],hc:{},eta0:0};
+  const mask=O.map(()=>true);
+  R.tgt=targets(mask,S.data);R.st0=R.tgt.slice();R.need=O.map(()=>0);R.cap=O.map(()=>0);R.done=O.map(()=>0);
+  R.pg=Array.from({length:S.pgs},(_,i)=>{const up=mapPG(i,mask);return{i,up,have:up.slice()};});
+  selPG=-1;
+}
+function stored(){
+  const nT=sum(R.need),G=nT>EPS?sum(R.done)/nT:1;
+  return R.osd.map((o,i)=>{const s0=R.st0[i],t=R.tgt[i];
+    if(R.need[i]>EPS)return s0+R.done[i];
+    if(s0>t+EPS&&(o.up||!o.in))return s0-(s0-t)*G;
+    return s0;});
+}
+function rateOf(){
+  const r=RATE[S.disk]/1e6,nic=NIC[S.net]/1e6;
+  const act=R.osd.filter((o,i)=>o.up&&o.in&&R.done[i]<Math.min(R.need[i],R.cap[i])-1e-7);
+  const c={};act.forEach(o=>c[o.n]=(c[o.n]||0)+1);
+  return act.map(o=>({o,v:r*Math.min(1,nic/(c[o.n]*r))}));
+}
+function grow(h){for(const{o,v}of rateOf()){const i=o.i;R.done[i]=Math.min(R.need[i],R.cap[i],R.done[i]+v*h);}}
+function eta(){let m=0;for(const{o,v}of rateOf()){const i=o.i;m=Math.max(m,(Math.min(R.need[i],R.cap[i])-R.done[i])/v);}return m;}
+function updPG(){
+  const P=pool(),nT=sum(R.need),G=nT>EPS?sum(R.done)/nT:1;
+  for(const p of R.pg){
+    if(p.have.filter(o=>R.osd[o].up).length<P.K)continue; // không còn nguồn
+    for(const o of p.up){
+      if(p.have.includes(o)||!R.osd[o].up)continue;
+      const f=R.need[o]>EPS?R.done[o]/R.need[o]:G;
+      if(f>=hash(p.i,R.osd[o].id,R.ep))p.have.push(o);
+    }
+    if(p.up.length&&p.up.every(o=>p.have.includes(o))&&p.have.length!==p.up.length)p.have=p.up.slice();
+  }
+}
+function newEpoch(){
+  updPG();
+  const st=stored(),mask=R.osd.map(o=>o.in);
+  R.st0=st;R.tgt=targets(mask,S.data);
+  R.need=R.osd.map((o,i)=>{const x=o.up&&o.in?R.tgt[i]-st[i]:0;return x>1e-6?x:0;});
+  R.cap=R.osd.map((o,i)=>Math.max(0,S.bf*o.tb-st[i]));
+  R.done=R.osd.map(()=>0);R.ep++;
+  R.pg.forEach(p=>p.up=mapPG(p.i,mask));
+  R.eta0=eta();
+}
+function log(sev,msg){R.log.push({t:R.t,sev,msg});if(R.log.length>250)R.log.shift();}
+function osdTxt(idx){
+  const ids=[...new Set(idx.map(i=>R.osd[i]?R.osd[i].id:i))].sort((a,b)=>a-b);if(!ids.length)return'';const parts=[];let s=ids[0],p=ids[0];
+  for(let k=1;k<=ids.length;k++){const x=ids[k];if(x===p+1){p=x;continue;}parts.push(s===p?`${s}`:`${s}–${p}`);s=p=x;}
+  return'osd.'+parts.join(', ');
+}
+function nextOut(){if(R.noout)return null;let m=null;R.osd.forEach(o=>{if(!o.up&&o.in&&!o.blk){const t=o.dAt+S.downOut;if(m===null||t<m)m=t;}});return m;}
+function autoOut(){
+  if(R.noout)return;
+  const c=R.osd.filter(o=>!o.up&&o.in&&!o.blk&&R.t-o.dAt>=S.downOut-1e-6).sort((a,b)=>a.dAt-b.dAt||a.i-b.i);
+  if(!c.length)return;
+  const outs=[],blk=[];
+  for(const o of c){
+    const inN=R.osd.filter(x=>x.in).length;
+    if(inN/R.osd.length<S.minIn){o.blk=true;blk.push(o.i);continue;}
+    o.in=false;outs.push(o.i);
+  }
+  if(outs.length){log('INF',`${osdTxt(outs)} marked out (down ${S.downOut} s) → bắt đầu backfill`);newEpoch();}
+  if(blk.length)log('WRN',`Không tự đánh dấu out ${osdTxt(blk)}: tỷ lệ OSD “in” đã dưới ${nf(S.minIn,2)} (mon_osd_min_in_ratio)`);
+}
+function step(dt){
+  let g=0;const b0=rateOf().length>0;
+  while(dt>1e-6&&g++<20000){
+    autoOut();
+    const nx=nextOut();let h=Math.min(dt,3600);
+    if(nx!==null&&nx>R.t)h=Math.min(h,nx-R.t+1e-6);
+    grow(h);R.t+=h;dt-=h;
+  }
+  autoOut();updPG();
+  if(b0&&!rateOf().length){const k=R.osd.some((o,i)=>o.up&&o.in&&R.need[i]>R.cap[i]+1e-6);log(k?'WRN':'INF',k?'Backfill dừng: OSD đích đã chạm backfillfull (backfill_toofull)':R.osd.some(o=>!o.up)?'Backfill hoàn tất: mọi bản thiếu đã được tạo lại':'Backfill hoàn tất: dữ liệu đã nằm đúng chỗ CRUSH mới chọn');}
+  reap();
+}
+const busy=()=>nextOut()!==null||rateOf().length>0;
+function settle(){let g=0;while(busy()&&g++<400){const nx=nextOut();step(nx!==null?Math.max(1,nx-R.t+1):Math.max(60,Math.min(eta()+1,86400)));}reap();}
+
+/* thay phần cứng khi cụm đang chạy: thêm ổ thì CRUSH cân bằng lại; rút ổ thì out trước, backfill, ổ trống mới purge */
+function relist(L){
+  const m=new Map();L.forEach((o,k)=>{if(o.i>=0)m.set(o.i,k);});
+  const pick=a=>L.map(o=>o.i>=0?a[o.i]:0),mp=a=>a.filter(o=>m.has(o)).map(o=>m.get(o));
+  R.tgt=pick(R.tgt);R.st0=pick(R.st0);R.need=pick(R.need);R.cap=pick(R.cap);R.done=pick(R.done);
+  R.pg.forEach(p=>{p.up=mp(p.up);p.have=mp(p.have);});
+  L.forEach((o,k)=>o.i=k);R.osd=L;
+}
+function addOsds(n,tbs){
+  const used=new Set(R.osd.map(o=>o.id)),L=R.osd.slice(),add=[];
+  for(const tb of tbs){let id=0;while(used.has(id))id++;used.add(id);add.push({i:-1,id,n,tb,up:true,in:true,dAt:null,blk:false,rm:false});}
+  let pos=-1;L.forEach((o,k)=>{if(o.n<=n)pos=k;});
+  L.splice(pos+1,0,...add);relist(L);newEpoch();
+  return add.map(o=>o.i);
+}
+function drainOsds(ids){ids.forEach(i=>{const o=R.osd[i];o.rm=true;o.in=false;o.blk=false;});newEpoch();reap();}
+function reap(){
+  const g=R.osd.filter(o=>o.rm&&!R.pg.some(p=>p.have.includes(o.i)||p.up.includes(o.i)));
+  if(!g.length)return;
+  const hs=[...new Set(g.map(o=>o.n))],gone=hs.filter(n=>R.osd.every(o=>o.n!==n||g.includes(o)));
+  log('INF',`${osdTxt(g.map(o=>o.i))} đã trống → ceph osd purge, tháo ổ khỏi ${hs.map(nm).join(', ')}${gone.length?` · ${gone.map(nm).join(', ')} rời cụm`:''}`);
+  relist(R.osd.filter(o=>!g.includes(o)));
+}
+
+/* hành động */
+function failOsds(ids,msg){const d=ids.filter(i=>R.osd[i].up);if(!d.length)return;d.forEach(i=>{const o=R.osd[i];o.up=false;o.dAt=R.t;o.blk=false;});log('WRN',msg||`${osdTxt(d)} down (ổ hỏng)`);updPG();}
+function failNode(n){const ids=R.osd.filter(o=>o.n===n).map(o=>o.i);failOsds(ids,`Host ${nm(n)} mất kết nối: ${osdTxt(ids)} down`);}
+function upOsds(ids){
+  const d=ids.filter(i=>!R.osd[i].up);if(!d.length)return;let reIn=false;
+  d.forEach(i=>{const o=R.osd[i];o.up=true;o.dAt=null;if(!o.in&&!o.rm){o.in=true;reIn=true;}});
+  R.osd.forEach(o=>o.blk=false);
+  log('INF',`${osdTxt(d)} boot${reIn?' · được đánh dấu in lại → dữ liệu cân bằng trở lại':d.every(i=>R.osd[i].rm)?' · vẫn out vì đang rút ổ':' · chưa bị out nên chỉ cần recovery theo log, gần như tức thì'}`);
+  if(reIn)newEpoch();else updPG();
+}
+function outOsds(ids){const d=ids.filter(i=>R.osd[i].in);if(!d.length)return;d.forEach(i=>{R.osd[i].in=false;R.osd[i].blk=false;});log('INF',`ceph osd out ${osdTxt(d)} (thủ công)`);newEpoch();}
+function setData(D){
+  const old=S.data;S.data=D;
+  if(old<=EPS){boot();return;}
+  const k=D/old;
+  R.st0=R.st0.map(x=>x*k);R.tgt=R.tgt.map(x=>x*k);R.need=R.need.map(x=>x*k);
+  R.cap=R.osd.map((o,i)=>Math.max(0,S.bf*o.tb-R.st0[i]));
+  R.done=R.done.map((x,i)=>Math.min(x*k,R.need[i],R.cap[i]));
+}
+
+/* trạng thái PG */
+function pgState(p,P){
+  const alive=Math.min(P.N,p.have.filter(o=>R.osd[o].up).length);
+  const miss=p.up.filter(o=>!p.have.includes(o));
+  let s=alive<P.K?'down':alive<P.M?'inact':alive<P.N?'deg':miss.length?'move':'clean',sub='';
+  if(s!=='clean'){
+    if(alive>=P.K&&miss.some(o=>R.osd[o].up&&R.need[o]>R.cap[o]+1e-6&&R.done[o]>=R.cap[o]-1e-6))sub='toofull';
+    else if(alive>=P.K&&miss.some(o=>R.osd[o].up))sub='backfill';
+    else if(p.have.some(o=>!R.osd[o].up&&R.osd[o].in))sub='waitout';
+    else if(p.up.length<P.N)sub='nodomain';
+    else if(alive<P.K)sub='nosrc';
+  }
+  if(s==='deg'&&sub==='backfill')s='rec';
+  if((s==='deg'||s==='move')&&sub==='toofull')s='full';
+  return{s,sub,alive,miss};
+}
+
+/* ảnh chụp toàn bộ số liệu để vẽ */
+function snap(){
+  const P=pool(),st=stored(),O=R.osd;
+  const fill=O.map((o,i)=>o.tb>0?st[i]/o.tb:0);
+  const live=O.filter(o=>o.up);
+  const cnt={clean:0,move:0,deg:0,rec:0,full:0,inact:0,down:0};let missC=0,nDeg=0,nToo=0,nUnder=0;
+  const pgs=R.pg.map(p=>{const x=pgState(p,P);cnt[x.s]++;missC+=P.N-x.alive;if(x.alive<P.N)nDeg++;if(x.sub==='toofull')nToo++;if(x.sub==='nodomain')nUnder++;return x;});
+  const rs=rateOf(),speed=sum(rs.map(x=>x.v));
+  const stuck=O.filter((o,i)=>o.up&&o.in&&R.need[i]>R.cap[i]+1e-6&&R.done[i]>=R.cap[i]-1e-6);
+  const recvTot=sum(O.map((o,i)=>o.up&&o.in?Math.min(R.need[i],R.cap[i]):0)),recvDone=sum(R.done),needTot=sum(R.need);
+  const shortTB=sum(O.map((o,i)=>o.up&&o.in?Math.max(0,R.need[i]-R.cap[i]):0));
+  const downIn=O.filter(o=>!o.up&&o.in),downOut=O.filter(o=>!o.up&&!o.in),blk=O.filter(o=>o.blk&&!o.up&&o.in),nx=nextOut();
+  const hosts=[...new Set(O.map(o=>o.n))],hostsDown=hosts.filter(n=>O.filter(o=>o.n===n).every(o=>!o.up));
+  const drain=O.filter(o=>o.rm),nOsd=O.length-drain.length,nHost=new Set(O.filter(o=>!o.rm).map(o=>o.n)).size;
+  const all=O.map(o=>!o.rm),inM=O.map(o=>o.in);
+  const raw=sum(O.filter(o=>!o.rm).map(o=>o.tb)),rawUp=sum(live.map(o=>o.tb)),rawUsed=sum(live.map(o=>st[o.i]));
+  const theo=dmax(all,1),nearAll=dmax(all,S.near),fullAll=dmax(all,S.full),n1=safeN1(S,O,all);
+  const avail=Math.max(0,dmax(inM,S.full)-S.data);
+  const maxF=live.length?Math.max(...live.map(o=>fill[o.i])):0;
+  const dn=O.length-live.length;
+  const nFull=live.filter(o=>fill[o.i]>=S.full-1e-9).length,nBf=live.filter(o=>fill[o.i]>=S.bf-1e-9&&fill[o.i]<S.full-1e-9).length,nNear=live.filter(o=>fill[o.i]>=S.near-1e-9&&fill[o.i]<S.bf-1e-9).length;
+  const hc=[];
+  if(R.noout)hc.push(['WRN','OSDMAP_FLAGS','noout flag(s) set']);
+  if(hostsDown.length)hc.push(['WRN','OSD_HOST_DOWN',`${hostsDown.length} host (${O.filter(o=>hostsDown.includes(o.n)).length} osds) down`]);
+  if(dn)hc.push(['WRN','OSD_DOWN',`${dn} osds down`]);
+  if(nFull)hc.push(['ERR','OSD_FULL',`${nFull} full osd(s)`]);
+  if(nBf)hc.push(['WRN','OSD_BACKFILLFULL',`${nBf} backfillfull osd(s)`]);
+  if(nNear)hc.push(['WRN','OSD_NEARFULL',`${nNear} nearfull osd(s)`]);
+  if(cnt.inact+cnt.down)hc.push(['WRN','PG_AVAILABILITY',`Reduced data availability: ${cnt.inact+cnt.down} pgs inactive${cnt.down?`, ${cnt.down} pgs down`:''}`]);
+  if(nDeg)hc.push(['WRN','PG_DEGRADED',`Degraded data redundancy: ${pct(missC/(R.pg.length*P.N))} objects degraded, ${nDeg} pgs degraded${nUnder?`, ${nUnder} pgs undersized`:''}`]);
+  if(nToo)hc.push(['WRN','PG_BACKFILL_FULL',`Low space hindering backfill (add storage if this doesn't resolve itself): ${nToo} pgs backfill_toofull`]);
+  const status=hc.some(h=>h[0]==='ERR')?'ERR':hc.length?'WARN':'OK';
+  const incident=dn>0||O.some(o=>!o.in)||rs.length>0||nDeg>0||cnt.move>0;
+  const phase=!incident?'ok':rs.length?'back':nx!==null?'wait':(stuck.length||nToo)?'stuck':(nDeg||cnt.move)?'hold':'done';
+  const planned=incident&&!dn&&!nDeg&&!O.some(o=>!o.in&&!o.rm); // thêm/rút ổ có kế hoạch, không có lỗi
+  return{P,st,fill,live,cnt,pgs,missC,nDeg,nToo,nUnder,rs,speed,stuck,recvTot,recvDone,needTot,shortTB,downIn,downOut,blk,nx,hosts,hostsDown,drain,nOsd,nHost,raw,rawUp,rawUsed,theo,nearAll,fullAll,n1,avail,maxF,dn,nFull,nBf,nNear,hc,status,incident,phase,planned};
+}
+
+/* ================= RENDER ================= */
+const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const pad2=n=>String(n).padStart(2,'0');
+function tfmt(t){t=Math.round(t);const d=Math.floor(t/86400),h=Math.floor(t%86400/3600),m=Math.floor(t%3600/60),s=t%60;return(d?`${d} ngày `:'')+`${pad2(h)}:${pad2(m)}:${pad2(s)}`;}
+function dur(x){if(!Number.isFinite(x))return'—';if(x<90)return`${Math.max(0,Math.round(x))} giây`;if(x<5400)return`${Math.round(x/60)} phút`;if(x<172800)return`${nf(x/3600,1)} giờ`;return`${nf(x/86400,1)} ngày`;}
+const STATE={
+  clean:['Đủ bản','active+clean','var(--ok)'],
+  move:['Đủ bản, đang di chuyển','remapped','var(--blueF)'],
+  deg:['Thiếu bản, vẫn đọc ghi','degraded','var(--ambF)'],
+  rec:['Thiếu bản, đang chép lại','backfilling','var(--blueF)'],
+  full:['Kẹt vì OSD đích đầy','backfill_toofull','var(--redF)'],
+  inact:['Dừng I/O, dưới min_size','peered','var(--redF)'],
+  down:['Không còn bản online','down','var(--disp)']
+};
+let lastPlan=null;
+/* thay nội dung mà không mất focus bàn phím, bỏ qua nếu không đổi */
+function setHTML(el,h){
+  if(el._h===h)return;el._h=h;
+  const a=document.activeElement,d=a&&el.contains(a)?a.dataset:null;
+  const keys=d?[d.osd!==undefined?`[data-osd="${d.osd}"]`:null,d.act?`[data-act="${d.act}"]${d.n!==undefined?`[data-n="${d.n}"]`:''}`:null,d.pg!==undefined?`[data-pg="${d.pg}"]`:null,d.n!==undefined?`[data-n="${d.n}"]`:null,'button'].filter(Boolean):[];
+  el.innerHTML=h;
+  for(const k of keys){const b=el.querySelector(k);if(b){b.focus({preventScroll:true});break;}}
+}
+
+function hcDiff(x){
+  const now={};x.hc.forEach(h=>now[h[1]]=h);
+  for(const k in now)if(!R.hc[k])log(now[k][0],`Health check failed: ${now[k][2]} (${k})`);
+  for(const k in R.hc)if(!now[k])log('INF',`Health check cleared: ${k}`);
+  R.hc={};for(const k in now)R.hc[k]=1;
+}
+function worstTxt(n1){const w=n1.worst;if(!w)return'mất 1 node';return w.t==='node'?`mất ${nm(w.n)}`:`hỏng ổ ${nf(R.osd[w.i]?.tb??0,2)} TB trên ${nm(w.n)}`;}
+
+function verdict(x,n1){
+  const P=x.P,c=x.cnt,D=S.data,w=worstTxt(n1),after=x.phase==='done'?` Cụm đã tự phục hồi sau sự cố; ${x.downOut.length} OSD hỏng đang out.`:'';
+  if(S.fd==='host'&&x.nHost<P.N)return{t:'bad',tag:'Cấu hình sai',title:`Cần ít nhất ${P.N} node cho ${P.lab}`,what:`Failure domain là host nên mỗi PG cần ${P.N} host khác nhau, nhưng cụm chỉ có ${x.nHost}. PG luôn thiếu bản.`,todo:'Thêm node, hoặc chọn kiểu bảo vệ cần ít node hơn.'};
+  if(c.down)return{t:'bad',tag:'Nghiêm trọng',title:`${c.down} PG không còn bản nào online`,what:'Mọi bản (hoặc quá nhiều mảnh EC) của các PG này nằm trên ổ đang down. Đọc ghi tới chúng bị treo; nếu không cứu được ổ thì phần dữ liệu đó mất hẳn.',todo:'Đưa node hoặc ổ đã tắt trở lại càng sớm càng tốt. Không purge OSD hỏng khi chưa chắc dữ liệu còn ở nơi khác.'};
+  if(c.inact)return{t:'bad',tag:'I/O bị chặn',title:`${pct(c.inact/R.pg.length)} PG đang dừng đọc ghi`,what:`Các PG này còn ít hơn min_size = ${P.M} bản sống nên Ceph tạm dừng I/O để không ghi lên quá ít bản. Dữ liệu chưa mất, nhưng máy ảo dùng các PG đó sẽ treo.${x.phase==='back'?' Backfill đang chạy, I/O trở lại khi PG đủ min_size.':''}`,todo:'Bật lại node đã tắt là cách nhanh nhất. Hạ min_size tạm thời chỉ là biện pháp cuối, vì khi đó chỉ một bản giữ dữ liệu.'};
+  if(x.nFull)return{t:'bad',tag:'Cụm đầy',title:`${x.nFull} OSD đã chạm full_ratio ${pct(S.full)}`,what:'Ceph chặn mọi thao tác ghi vào pool dùng các OSD này (OSD_FULL, HEALTH_ERR).',todo:'Xoá bớt dữ liệu hoặc snapshot, thêm ổ hoặc node. Có thể tạm nâng full_ratio thêm 1–2% chỉ để dọn dẹp.'};
+  const dr=x.drain.length?osdTxt(x.drain.map(o=>o.i)):'',u=P.ec?'mảnh':'bản';
+  if(x.phase==='stuck'&&dr)return{t:'bad',tag:'Rút ổ bị kẹt',title:'Các ổ còn lại không đủ chỗ để nhận dữ liệu',what:`OSD đích đã chạm backfillfull ${pct(S.bf)} nên từ chối nhận thêm (backfill_toofull). ${dr} vẫn giữ phần dữ liệu chưa chuyển được, còn thiếu khoảng ${tbf(x.shortTB)} chỗ trống. Tháo ổ lúc này là mất ${u}.`,todo:'Bấm “Huỷ rút” trên dải node để đưa ổ trở lại (tương đương ceph osd in), hoặc thêm ổ, thêm node, hoặc xoá bớt dữ liệu rồi mới rút.'};
+  if(x.phase==='back'&&x.planned)return{t:'warn',tag:dr?'Đang rút ổ':'Đang cân bằng dữ liệu',
+    title:dr?`Đang chuyển dữ liệu khỏi ${dr}, còn khoảng ${dur(eta())}`:`Đang cân bằng lại dữ liệu, còn khoảng ${dur(eta())}`,
+    what:(dr?`Ổ được đánh dấu out trước khi tháo nên mọi PG vẫn đủ ${P.N} ${u}: ${u} trên ổ đang rút vẫn phục vụ cho tới khi ${u} mới chép xong (remapped+backfilling, không degraded).`:`CRUSH đặt lại một phần PG lên ổ mới (hoặc ổ vừa được đưa lại vào cụm). PG vẫn đủ ${u} trong lúc chép (remapped+backfilling); các ổ khác nhẹ dần.`)+` Đã chép ${tbf(x.recvDone)} / ${tbf(x.needTot)}.${x.needTot>x.recvTot+1e-6?' Một phần sẽ không chép được vì OSD đích chạm backfillfull.':''}`,
+    todo:dr?'Chờ backfill xong: ổ trống sẽ được purge và biến khỏi dải node. Muốn huỷ thì bấm “Huỷ rút” (tương đương ceph osd in).':'Không cần làm gì. Ngoài thực tế nên thêm ổ vào giờ thấp điểm vì backfill chiếm băng thông của máy ảo.'};
+  if(x.phase==='stuck')return{t:'bad',tag:'Recovery kẹt',title:'Hết chỗ để tạo lại bản sao',what:`Các OSD đích đã chạm backfillfull ${pct(S.bf)} nên từ chối backfill (backfill_toofull). Còn thiếu khoảng ${tbf(x.shortTB)} chỗ trống; ${x.nDeg} PG mẫu tiếp tục thiếu bản.`,todo:'Sửa node hỏng, thêm ổ hoặc node, hoặc xoá bớt dữ liệu. Nâng backfillfull_ratio là con dao hai lưỡi: dễ đẩy OSD tới full.'};
+  if(x.phase==='back')return{t:'warn',tag:'Đang tự phục hồi',title:`Backfill đang chạy, còn khoảng ${dur(eta())}`,what:`Ceph đang chép lại bản còn thiếu lên các OSD còn lại (${tbf(x.recvDone)} / ${tbf(x.needTot)}). Nếu mất thêm một node trong lúc này, một số PG có thể dừng I/O.${x.needTot>x.recvTot+1e-6?' Một phần sẽ không chép được vì OSD đích chạm backfillfull.':''}`,todo:'Tránh bảo trì hay reboot node khác cho tới khi cụm sạch. Theo dõi nearfull trên các node còn lại.'};
+  if(x.phase==='wait')return{t:'warn',tag:'Đang chờ',title:`Degraded, ${dur(Math.max(0,x.nx-R.t))} nữa mới bắt đầu backfill`,what:`${x.downIn.length} OSD đang down nhưng vẫn “in”. Ceph đợi mon_osd_down_out_interval (${S.downOut} giây) phòng khi node chỉ khởi động lại. Dữ liệu vẫn đọc ghi với số bản còn lại.`,todo:'Nếu node sẽ quay lại ngay, bật cờ noout để tránh chép dữ liệu vô ích. Nếu node hỏng hẳn, cứ để Ceph tự đánh dấu out.'};
+  if(x.phase==='hold'){
+    if(x.blk.length)return{t:'warn',tag:'Không tự phục hồi',title:`Ceph không tự đánh dấu out ${x.blk.length} OSD`,what:`Tỷ lệ OSD còn “in” đã dưới mon_osd_min_in_ratio (${nf(S.minIn,2)}), nên Ceph giữ nguyên để không dồn quá nhiều dữ liệu lên số ổ còn lại. ${x.nDeg} PG mẫu vẫn thiếu bản.`,todo:'Sửa node hỏng. Nếu chắc chắn còn đủ chỗ, chạy ceph osd out cho các OSD đó (nút “Đánh dấu OUT” trên dải node).'};
+    if(R.noout&&x.downIn.length)return{t:'warn',tag:'Đang bảo trì',title:'noout đang bật: Ceph không di chuyển dữ liệu',what:`${x.downIn.length} OSD down nhưng không bị out. PG chạy degraded với số bản còn lại; khi node quay lại chỉ cần recovery ngắn.`,todo:'Hoàn tất bảo trì, bật lại node rồi tắt cờ noout. Đừng để noout bật lâu.'};
+    return{t:'warn',tag:'Thiếu failure domain',title:`Không đủ node để tạo lại đủ ${P.N} ${P.ec?'mảnh':'bản'}`,what:`Chỉ còn ${x.hosts.length-x.hostsDown.length} host hoạt động cho pool cần ${P.N} host khác nhau. PG ở trạng thái undersized cho tới khi node quay lại; ${x.nDeg} PG mẫu đang thiếu bản.`,todo:'Sửa hoặc thay node hỏng sớm. Với cụm vừa đủ số node, đây là hành vi bình thường: dữ liệu không dồn đi đâu, nhưng cụm không chịu thêm lỗi.'};
+  }
+  if(x.nBf||x.nNear)return{t:'warn',tag:'Gần đầy',title:`Đã vượt ngưỡng nearfull ${pct(S.near)}`,what:`OSD đầy nhất đang ở ${pct(x.maxF)}. Ceph báo HEALTH_WARN; nếu mất thêm node sẽ không còn chỗ để backfill.${after}`,todo:'Lên kế hoạch thêm dung lượng ngay; xem mục dự báo bên dưới.'};
+  const done=x.phase==='done',nd=n1.noDom?' Cụm cũng không còn đủ node để tạo lại bản nếu mất cả một node.':'';
+  if(D>n1.bf+EPS)return{t:'bad',tag:done?'Đã phục hồi, nhưng không an toàn':'Không an toàn N+1',title:`Nếu ${w}, recovery sẽ kẹt`,what:`Sau khi tạo lại bản sao, OSD đầy nhất sẽ phải chứa ${pct(D*n1.b)} — vượt backfillfull ${pct(S.bf)}. Mức tối đa để còn tự phục hồi là ${tbf(n1.bf)}, cụm đang có ${tbf(D)}.${nd}${after}`,todo:done?'Sửa hoặc thay node hỏng càng sớm càng tốt; trong lúc chờ, đừng để dữ liệu tăng thêm.':`Giảm dữ liệu xuống dưới ${tbf(n1.near)} hoặc thêm dung lượng (xem gợi ý ở mục kế hoạch).`};
+  if(D>n1.near+EPS)return{t:'warn',tag:done?'Đã phục hồi, sát giới hạn':'Sát giới hạn',title:`Nếu ${w}, vẫn phục hồi được nhưng sẽ vượt nearfull`,what:`Sau recovery OSD đầy nhất sẽ ở khoảng ${pct(D*n1.b)}, trên nearfull ${pct(S.near)}. Còn ${tbf(n1.bf-D)} trước khi recovery bị kẹt.${nd}${after}`,todo:done?'Sửa node hỏng sớm để lấy lại dư địa.':`Giữ dữ liệu dưới ${tbf(n1.near)} hoặc lên kế hoạch thêm dung lượng.`};
+  if(n1.noDom)return{t:done?'warn':'ok',tag:done?'Đã tự phục hồi':'Ổn định',title:`Khoẻ, nhưng mất 1 node sẽ không tạo lại được đủ ${P.ec?'mảnh':'bản'}`,what:`Pool cần ${P.N} host khác nhau và cụm đang có đúng ${x.hosts.length-x.hostsDown.length}. Mất 1 node thì PG chạy thiếu 1 ${P.ec?'mảnh':'bản'} cho tới khi sửa xong. Hỏng 1 ổ vẫn tự phục hồi được khi dữ liệu dưới ${tbf(n1.near)}.${after}`,todo:done?'Sửa hoặc thay node hỏng để cụm chịu lỗi trở lại.':`Thêm node thứ ${x.hosts.length+1} nếu muốn cụm tự phục hồi. Lưu ý: hỏng 1 ổ sẽ dồn dữ liệu sang các ổ còn lại của chính node đó.`};
+  return{t:done?'warn':'ok',tag:done?'Đã tự phục hồi':'Ổn định',title:done?'Đã phục hồi, vẫn chịu được mất thêm 1 node':'An toàn: mất 1 node vẫn tự phục hồi',what:`Nếu ${w}, sau recovery OSD đầy nhất ở khoảng ${pct(D*n1.b)} — dưới nearfull. Còn ${tbf(n1.near-D)} có thể ghi thêm trước khi mất mức an toàn này.${after}`,todo:done?'Sửa node hỏng để lấy lại dư địa.':'Thử bấm “Tắt node” trên một dải node, hoặc chọn một kịch bản hướng dẫn.'};
+}
+
+function gauge(x){
+  const D=S.data,mx=x.theo||1,n1=x.n1,pos=v=>Math.max(0,Math.min(100,v/mx*100));
+  const cls=(D>x.nearAll+EPS||D>n1.bf+EPS)?'b':D>n1.near+EPS?'w':'';
+  let h=`<div class="gbar"><i class="gzone" style="left:${pos(n1.bf)}%;right:0"></i><i class="gfill ${cls}" style="width:${pos(D)}%"></i></div>`;
+  h+=`<div class="tick up a" style="left:${pos(x.nearAll)}%"><span>${pct(S.near)}</span></div><div class="tick up2 r" style="left:${pos(x.fullAll)}%"><span>${pct(S.full)} full</span></div>`;
+  h+=`<div class="tick dn k" style="left:${pos(n1.near)}%"><span>${n1.noDom?'an toàn khi hỏng ổ':'an toàn N+1'}</span></div>`;
+  $('#gauge').innerHTML=h;
+  $('#d-val').textContent=tbf(D);
+  $('#d-pct').textContent=`${pct(D/mx)} mức tối đa lý thuyết`;
+  $('#g-note').textContent=n1.noDom
+    ?`Cụm không đủ node để tạo lại ${x.P.ec?'mảnh':'bản'} khi mất cả một node, nên rủi ro dung lượng đến từ việc hỏng 1 ổ: dữ liệu dồn sang các ổ còn lại của chính node đó. An toàn tới ${tbf(n1.near)}; trên ${tbf(n1.bf)} recovery sẽ kẹt ở backfillfull.`
+    :`Vạch “an toàn N+1”: dữ liệu tối đa để nếu ${worstTxt(n1)} thì sau recovery vẫn dưới nearfull (${tbf(n1.near)}). Vùng sọc: trên ${tbf(n1.bf)} recovery sẽ kẹt ở backfillfull.`;
+}
+function figs(x){
+  const P=x.P,simple=x.raw/(P.ec?P.N/P.k:P.N);
+  const f=[
+    ['RAW',tbf(x.raw),`${x.nOsd} OSD trên ${x.nHost} node${x.drain.length?` · ${x.drain.length} ổ đang rút`:''}`],
+    ['Khả dụng tối đa',tbf(x.theo),(P.ec?`RAW × ${P.k}/${P.N}`:`RAW ÷ ${P.N} bản sao`)+(x.theo<simple-.01?' · bị node lệch giới hạn':'')],
+    ['MAX AVAIL (ceph df)',tbf(x.avail),`ghi thêm được trước khi OSD đầy nhất chạm ${pct(S.full)}`],
+    ['Chịu lỗi cùng lúc',S.fd==='host'?`${P.N-P.M} node`:'không đảm bảo',S.fd==='host'?`không gián đoạn I/O; mất ${(P.ec?P.m:P.N-1)+1} node cùng lúc mới mất dữ liệu`:'failure domain = osd: một node có thể giữ nhiều bản của cùng PG']
+  ];
+  $('#figs').innerHTML=f.map(([k,v,s])=>`<div class="fig"><div class="k">${k}</div><div class="v num">${v}</div><div class="small mute">${s}</div></div>`).join('');
+}
+function strips(x){
+  const p=selPG>=0?R.pg[selPG]:null,sel=p?new Set([...p.have,...p.up]):null;
+  const ticks=[S.near,S.bf,S.full].map(r=>`<u style="left:${r*100}%"></u>`).join('');
+  const rmN=x.hosts.filter(n=>n>=S.nodes.length);
+  setHTML($('#strips'),x.hosts.map(n=>{
+    const os=R.osd.filter(o=>o.n===n),up=os.filter(o=>o.up),dn=os.filter(o=>!o.up),din=dn.filter(o=>o.in);
+    const act=os.filter(o=>!o.rm),drn=os.filter(o=>o.rm),allRm=!act.length,upIn=up.filter(o=>o.in);
+    const cap=sum(os.map(o=>o.tb)),capUp=sum(up.map(o=>o.tb)),capIn=sum(upIn.map(o=>o.tb));
+    const used=sum(up.map(o=>x.st[o.i])),tgt=sum(upIn.map(o=>R.tgt[o.i]));
+    const f=capUp>0?used/capUp:0,ft=capIn>0?tgt/capIn:0,allDown=!up.length;
+    const cls=f>=S.bf-1e-9?'b':f>=S.near-1e-9?'w':'';
+    const proj=x.incident&&upIn.length&&ft>f+.005;
+    const st=allDown?(allRm?'ĐANG RÚT · DOWN':din.length?`DOWN · ${dur(R.t-Math.min(...dn.map(o=>o.dAt)))}`:'DOWN · OUT'):allRm?'ĐANG RÚT KHỎI CỤM':dn.length?`${dn.length} ổ hỏng`:drn.length?`${drn.length} ổ đang rút`:'ONLINE';
+    const disks=os.map(o=>{
+      const fi=x.fill[o.i],c=[!o.up?'dn':'',o.rm?'rm':!o.in?'out':'',fi>=S.bf-1e-9?'b':fi>=S.near-1e-9?'w':'',sel&&sel.has(o.i)?'hl':''].join(' ').trim();
+      const lab=`osd.${o.id} · ${nf(o.tb,2)} TB · ${pct(fi)} · ${o.up?'up':'down'}/${o.in?'in':'out'}${o.rm?' · đang rút':''} — bấm để ${o.up?'làm hỏng':'sửa'}`;
+      return`<button class="osd ${c}" data-osd="${o.i}" title="${lab}" aria-label="${lab}"><i style="height:${Math.min(100,fi*100)}%"></i></button>`;}).join('');
+    const fw=Math.min(100,f*100),tw=Math.min(100,ft*100);
+    const line=allDown?`<span>Offline · ${tbf(cap)} RAW không còn phục vụ</span>`:`<span><b>${pct(f)}</b> · ${tbf(used)} / ${tbf(capUp)}</span>${proj?`<span>→ ${x.planned?'sau khi chuyển xong':'sau recovery'} <b>${pct(ft)}</b></span>`:allRm?'<span>→ trống thì purge</span>':''}`;
+    const btns=[up.length?`<button class="btn sm red" data-act="fail" data-n="${n}">Tắt node</button>`:'',dn.length?`<button class="btn sm pri" data-act="up" data-n="${n}">Bật lại</button>`:'',din.length?`<button class="btn sm" data-act="out" data-n="${n}">Đánh dấu OUT</button>`:'',drn.length?`<button class="btn sm" data-act="cancelrm" data-n="${n}">Huỷ rút</button>`:'',!allRm&&act.length<24?`<button class="btn sm" data-act="addosd" data-n="${n}" aria-label="Thêm ổ cho ${nm(n)}">+ ổ</button>`:'',act.length>1?`<button class="btn sm" data-act="rmosd" data-n="${n}" aria-label="Rút một ổ khỏi ${nm(n)}">− ổ</button>`:''].join('');
+    const sz=allRm?`${os.length} ổ đang rút`:`${act.length} × ${nf(act[0].tb,2)} TB${drn.length?` +${drn.length} đang rút`:''}`;
+    return`<div class="strip${allDown?' down':allRm?' rm':''}"><div class="sname"><b>${nm(n)}</b><span>${st}</span><span>${sz}</span></div><div class="sbody"><div class="disks">${disks}</div><div class="cap"><i class="c ${cls}" style="width:${fw}%"></i>${proj?`<i class="p${ft>S.bf?' b':''}" style="left:${fw}%;width:${Math.max(0,tw-fw)}%"></i>`:''}${ticks}</div><div class="sline">${line}<span class="sp"></span><span class="sact">${btns}</span></div></div></div>`;
+  }).join('')+(S.nodes.length<12?(rmN.length?`<button class="addn" data-act="addnode" disabled>+ Thêm node (chờ rút xong ${rmN.map(nm).join(', ')})</button>`:`<button class="addn" data-act="addnode">+ Thêm node giống ${nm(S.nodes.length-1)}</button>`):''));
+}
+function timeline(x){
+  $('#clock').textContent='T+'+tfmt(R.t);
+  const ph=x.phase;let s2='skip',s3='skip',s4='skip';
+  if(ph==='wait')s2='now';
+  else if(ph==='back'){s2='done';s3='now';}
+  else if(ph==='stuck'){s2='done';s3='bad';}
+  else if(ph==='hold'){if(x.blk.length||R.noout)s2='bad';else{s2='done';s3='bad';}}
+  else if(ph==='done'){s2=s3=s4='done';}
+  else if(ph==='ok')s4='done';
+  const pl=x.planned;if(pl&&s2==='done')s2='skip';
+  const t1=x.dn?`${x.dn} OSD down`:x.drain.length?`rút ${x.drain.length} ổ`:pl?'thêm ổ / node':x.incident?'đã xử lý':'chưa có';
+  const t2=pl?(x.drain.length?'out thủ công, không chờ':'không cần'):x.nx!==null?`còn ${dur(Math.max(0,x.nx-R.t))}`:R.noout&&x.downIn.length?'noout: không out':x.blk.length?'bị chặn (min_in_ratio)':x.downOut.length?`${x.downOut.length} OSD đã out`:`sau ${dur(S.downOut)} down`;
+  const t3=ph==='back'?`${pct(x.needTot?x.recvDone/x.needTot:1)} · còn ${dur(eta())}`:ph==='stuck'?'kẹt: backfill_toofull':(ph==='hold'&&s3==='bad')?'không đủ host':ph==='done'?'xong':'—';
+  const t4=ph==='done'?'PG sạch trở lại':ph==='ok'?'HEALTH_OK':'—';
+  $('#phases').innerHTML=[[pl?'1 · Thay đổi':'1 · Sự cố',t1,x.incident?'done':'skip'],['2 · Chờ OUT',t2,s2],['3 · Backfill',t3,s3],['4 · Ổn định',t4,s4]].map(([a,b,s])=>`<div class="ph" data-s="${s}"><b>${a}</b>${b}</div>`).join('');
+  let r='';
+  if(x.needTot>1e-6){const fr=x.recvDone/x.needTot;r=`<div class="prog${x.stuck.length?' b':''}"><i style="width:${fr*100}%"></i></div><div class="small mute num">Đã chép ${tbf(x.recvDone)} / ${tbf(x.needTot)}${x.rs.length?` · khoảng ${nf(x.speed*1e3,1)} GB/s · còn ~${dur(eta())}`:''}${x.shortTB>1e-6?` · thiếu chỗ ${tbf(x.shortTB)}`:''}</div>`;}
+  else if(!x.incident)r='<p class="small mute">Chưa có sự cố. Bấm “Tắt node” trên một dải node: đồng hồ sẽ tự chạy và dừng khi cụm ổn định.</p>';
+  $('#rec').innerHTML=r;
+  $('#play').textContent=R.play?'Tạm dừng':'Chạy thời gian';
+  $('#speed').value=String(R.spd||0);$('#noout').checked=R.noout;
+  $('#hc').innerHTML=x.hc.length?x.hc.map(([s,c,m])=>`<div class="${s==='ERR'?'ERR':''}"><code>${c}</code> ${esc(m)}</div>`).join(''):'<div style="border-left-color:var(--ink)"><code>HEALTH_OK</code> Không có cảnh báo.</div>';
+  $('#log').innerHTML=R.log.slice(-80).reverse().map(l=>`<div><span class="t">T+${tfmt(l.t)}</span> <span class="${l.sev}">[${l.sev}]</span> ${esc(l.msg)}</div>`).join('')||'<div class="t">Nhật ký trống.</div>';
+}
+function stateStr(s,P){
+  if(s.s==='clean')return'active+clean';
+  if(s.s==='down')return s.sub==='nosrc'?'incomplete':'down';
+  const a=[];if(s.s!=='inact')a.push('active');if(s.alive<P.N)a.push('undersized','degraded');if(s.s==='inact')a.push('peered');
+  if(s.miss.length)a.push('remapped');if(s.sub==='toofull')a.push('backfill_toofull');else if(s.sub==='backfill')a.push('backfilling');
+  return a.join('+');
+}
+function pgView(x){
+  const P=x.P,n=R.pg.length;
+  setHTML($('#pgmap'),x.pgs.map((s,i)=>`<button class="pg ${s.s==='clean'?'':s.s}${i===selPG?' sel':''}" data-pg="${i}" aria-label="PG 1.${i.toString(16)}: ${stateStr(s,P)}"></button>`).join(''));
+  $('#pg-sum').textContent=`${n} PG mẫu · ${P.lab} · min_size ${P.M}`;
+  $('#pgbars').innerHTML=Object.keys(STATE).map(k=>{const c=x.cnt[k];return`<div class="bar"><span><i class="sw8" style="background:${STATE[k][2]}"></i>${STATE[k][0]} <span class="mute">· ${STATE[k][1]}</span></span><b class="num" style="text-align:right">${c}</b><div class="tr"><i style="width:${c/n*100}%;background:${STATE[k][2]}"></i></div></div>`;}).join('');
+  if(selPG>=0&&R.pg[selPG]){
+    const p=R.pg[selPG],s=x.pgs[selPG];
+    const cp=[...new Set([...p.have,...p.up])].map(o=>{const O=R.osd[o],h=p.have.includes(o),u=p.up.includes(o);return`osd.${O.id} (${nm(O.n)}, ${!O.up?'down':h&&u?'có bản':h?(O.rm?'ổ đang rút, xoá khi chép xong':'bản cũ, sẽ xoá'):'đang chép tới'})`;}).join(' · ');
+    $('#pginfo').innerHTML=`<b>PG 1.${p.i.toString(16)}</b> · <code>${stateStr(s,P)}</code> · ${s.alive}/${P.N} ${P.ec?'mảnh':'bản'} online<br><span class="mute">${cp}</span>`;
+  }else $('#pginfo').textContent='Chưa chọn PG nào. Bấm vào một ô để xem.';
+}
+function nice(v){const e=Math.pow(10,Math.floor(Math.log10(v)));const f=v/e;return(f<=1?1:f<=2?2:f<=5?5:10)*e;}
+function chart(){
+  const svg=$('#chart');if(!lastPlan||!svg)return;
+  const{D,g,safe,near,full,noDom}=lastPlan,W=Math.max(300,svg.clientWidth||600),Hh=280,L=52,Rr=12,T=24,B=28;
+  const ymax=Math.max(full*1.1,(D+24*g)*1.04,1e-6),X=m=>L+(W-L-Rr)*m/24,Y=v=>T+(Hh-T-B)*(1-v/ymax),st=nice(ymax/4);
+  let s=`<text x="4" y="14" font-size="13" fill="var(--mute)">TB dữ liệu</text>`;
+  for(let v=0;v<=ymax+1e-9;v+=st)s+=`<line x1="${L}" x2="${W-Rr}" y1="${Y(v)}" y2="${Y(v)}" stroke="var(--line)"/><text x="${L-8}" y="${Y(v)+4}" text-anchor="end" font-size="13" fill="var(--mute)">${nf(v,st<1?1:0)}</text>`;
+  [0,6,12,18,24].forEach(m=>s+=`<text x="${X(m)}" y="${Hh-6}" text-anchor="${m===0?'start':m===24?'end':'middle'}" font-size="13" fill="var(--mute)">${m===0?'hiện tại':m+' tháng'}</text>`);
+  const lv=[[full,'var(--red)','',`full ${pct(S.full)}`,'end',-6],[near,'var(--ink)','4 4',`nearfull ${pct(S.near)}`,'end',16]];
+  if(!noDom)lv.push([safe,'var(--amb)','8 5','an toàn N+1','start',-6]);
+  lv.forEach(([v,c,da,t,an,dy])=>{if(v>ymax)return;s+=`<line x1="${L}" x2="${W-Rr}" y1="${Y(v)}" y2="${Y(v)}" stroke="${c}" stroke-width="2"${da?` stroke-dasharray="${da}"`:''}/><text x="${an==='end'?W-Rr-2:L+6}" y="${Y(v)+dy}" text-anchor="${an}" font-size="13" font-weight="600" fill="${c}">${t}</text>`;});
+  s+=`<line x1="${X(0)}" y1="${Y(D)}" x2="${X(24)}" y2="${Y(D+24*g)}" stroke="var(--ink)" stroke-width="3"/><circle cx="${X(0)}" cy="${Y(D)}" r="5" fill="var(--ink)"/>`;
+  (noDom?[near,full]:[safe,near,full]).forEach(v=>{if(g>0&&v>D){const m=(v-D)/g;if(m<=24)s+=`<circle cx="${X(m)}" cy="${Y(v)}" r="6" fill="var(--card)" stroke="var(--ink)" stroke-width="2"/>`;}});
+  svg.setAttribute('viewBox',`0 0 ${W} ${Hh}`);svg.innerHTML=s;
+}
+function plan(){
+  const D=S.data,g=Math.max(0,+S.growth||0),O=osdList(S),all=O.map(()=>true),n1=safeN1(S,O,all);
+  const near=dmax(all,S.near,S,O),full=dmax(all,S.full,S,O),safe=n1.noDom?near:n1.near;
+  const mo=L=>g>0&&L>D?(L-D)/g:null,ms=mo(safe),mn=mo(near),mf=mo(full);
+  $('#fc-title').textContent=D>safe+EPS?(n1.noDom?'Đã vượt nearfull':'Đã vượt mức an toàn N+1'):g<=0?'Không tăng trưởng: mức an toàn giữ nguyên':(ms<1?'Chưa tới 1 tháng nữa là hết an toàn':`Còn khoảng ${nf(ms,0)} tháng trước khi hết an toàn`)+(n1.noDom?' (nearfull)':' N+1');
+  $('#fc-note').textContent=`Sau 12 tháng: ${tbf(D+12*g)}. `+[ms!==null&&!n1.noDom?`Hết an toàn N+1 sau ~${nf(ms,1)} tháng`:null,mn!==null?`chạm nearfull sau ~${nf(mn,1)} tháng`:null,mf!==null?`chạm full sau ~${nf(mf,1)} tháng`:null].filter(Boolean).join(' · ');
+  lastPlan={D,g,safe,near,full,noDom:n1.noDom};chart();
+  const opts=['r2','r3','e21','e42','e83'].map(k=>{const s2={...S,prot:k,min:PROT[k].ec?PROT[k].k+1:PROT[k].min},P2=pool(s2),ok=S.fd!=='host'||S.nodes.length>=P2.N,r=safeN1(s2,O,all);return{k,P2,ok,noDom:r.noDom,lim:r.noDom?dmax(all,S.near,s2,O):r.near};});
+  const mx=Math.max(1e-9,...opts.map(o=>o.ok?o.lim:0));
+  $('#cmp').innerHTML=opts.map(o=>`<div class="ci${o.k===S.prot?' on':''}"><b>${PROT[o.k].lab}${o.k===S.prot?' · đang dùng':''}</b><span class="num">${o.ok?tbf(o.lim):'—'}</span><div class="tr"><i class="${o.ok?'':'x'}" style="width:${o.ok?o.lim/mx*100:100}%"></i></div><span class="mute">${!o.ok?`Cần ít nhất ${o.P2.N} node`:o.noDom?`Mất 1 node không tạo lại được đủ ${o.P2.ec?'mảnh':'bản'}`:o.P2.N>o.P2.M?`Chịu mất ${o.P2.N-o.P2.M} node không gián đoạn I/O`:'Mất 1 node là dừng I/O (min_size = k+1)'}</span></div>`).join('');
+  const tpl=S.nodes[S.nodes.length-1],need=D+12*g;let k=0,lv=safe,nd=n1.noDom;
+  while(k<=16&&(nd||lv<need-EPS)){k++;const s2={...S,nodes:[...S.nodes,...Array.from({length:k},()=>tpl.slice())]},O2=osdList(s2),a2=O2.map(()=>true),r2=safeN1(s2,O2,a2);nd=r2.noDom;lv=nd?dmax(a2,S.near,s2,O2):r2.near;}
+  const tn=`${nm(S.nodes.length-1)} (${tpl.length} × ${nf(tpl[0],2)} TB)`;
+  $('#advice').innerHTML=k===0?`<b>Chưa cần mua thêm trong 12 tháng.</b> Dữ liệu dự kiến ${tbf(need)} vẫn dưới mức an toàn ${tbf(safe)}.`
+    :k>16?`<b>Cần thay đổi lớn.</b> Thêm 16 node như ${tn} vẫn chưa đủ cho ${tbf(need)} dữ liệu — cân nhắc ổ lớn hơn hoặc erasure coding.`
+    :`<b>Cần thêm ${k} node</b> như ${tn} để ${tbf(need)} dữ liệu sau 12 tháng vẫn tự phục hồi được khi mất 1 node. Mức an toàn mới: ${tbf(lv)}.`;
+}
+function draw(full){
+  const x=snap();hcDiff(x);
+  const h=$('#health');h.dataset.s=x.status;h.textContent='HEALTH_'+x.status;
+  $('#undo').disabled=!H.length;
+  const n1c=x.incident?safeN1(S,R.osd,R.osd.map(o=>o.in&&o.up)):x.n1;
+  const v=verdict(x,n1c);lastV=v;$('#verdict').dataset.t=v.t;$('#v-tag').textContent=v.tag;$('#v-title').textContent=v.title;$('#v-what').textContent=v.what;$('#v-todo').textContent=v.todo;
+  gauge(x);figs(x);strips(x);timeline(x);pgView(x);scenView();
+  if(full)plan();
+}
+
+/* ================= KỊCH BẢN ================= */
+const SC=[
+ {id:'one',lab:'Mất 1 node',title:'Mất 1 node rồi tự phục hồi',setup:{p:'p4',data:12},steps:[
+  ['Cụm 4 node, mỗi node 8 ổ SSD 1,8 TB, pool 3 bản sao, 12 TB dữ liệu. Mỗi PG có 3 bản trên 3 node khác nhau; mỗi node đang dùng khoảng 62%.',[]],
+  ['pve2 mất điện. PG có bản trên pve2 còn 2/3 bản: chuyển sang degraded (ô cam) nhưng vẫn đọc ghi vì min_size = 2.',[['fail',1]]],
+  ['Ceph chờ 10 phút (mon_osd_down_out_interval) rồi đánh dấu OSD của pve2 là out. CRUSH chọn chỗ mới cho bản thứ 3 và backfill bắt đầu (ô xanh).',[['adv',601]]],
+  ['Backfill xong: mọi PG lại đủ 3 bản trên 3 node còn lại, mỗi node lên khoảng 83% — sát nearfull 85%. Cụm vẫn HEALTH_WARN vì có OSD down.',[['settle']]],
+  ['pve2 sửa xong và bật lại: OSD được đánh dấu in, dữ liệu cân bằng trở lại về 4 node.',[['up',1],['settle']]]]},
+ {id:'seq',lab:'Mất lần lượt nhiều node',title:'Mất lần lượt từng node, có recovery giữa các lần',setup:{p:'p5',data:12},steps:[
+  ['5 node × 8 ổ 1,8 TB, 12 TB dữ liệu, 3 bản sao. Ta làm hỏng lần lượt từng node, mỗi lần chờ Ceph xử lý xong.',[]],
+  ['Mất pve1. Sau 10 phút Ceph out 8 OSD và backfill sang 4 node còn lại; mỗi node lên khoảng 62%.',[['fail',0],['settle']]],
+  ['Mất tiếp pve2. Lần này Ceph chỉ tự out được 3/8 OSD: đã có 20% OSD out, out thêm sẽ làm tỷ lệ OSD “in” dưới 0,75 (mon_osd_min_in_ratio). PG trên 5 OSD còn lại chạy thiếu bản.',[['fail',1],['settle']]],
+  ['Admin thấy còn đủ chỗ nên chạy ceph osd out cho các OSD đó. Backfill xong: 3 node còn lại giữ đủ 3 bản, mỗi node khoảng 83% — sát nearfull.',[['outnode',1],['settle']]],
+  ['Mất tiếp pve3: chỉ còn 2 node. Ceph không out thêm (tỷ lệ in đã thấp) và cũng không có host thứ 3 để đặt bản. PG chạy 2/3 bản; cụm không chịu thêm lỗi nào nữa.',[['fail',2],['settle']]]]},
+ {id:'two',lab:'Mất 2 node cùng lúc',title:'Mất 2 node cùng lúc',setup:{p:'p5',data:12},steps:[
+  ['5 node, 3 bản sao, min_size 2, 12 TB dữ liệu.',[]],
+  ['pve1 và pve2 cùng tắt (ví dụ chung một nguồn điện). PG có 2 bản trên hai node này chỉ còn 1 bản: dưới min_size nên dừng I/O (ô đỏ). Dữ liệu chưa mất.',[['fail',0],['fail',1]]],
+  ['Sau 10 phút Ceph out OSD và backfill từ bản còn lại, PG đỏ chuyển dần về đọc ghi được. Nhưng Ceph chỉ out được 11/16 OSD vì mon_osd_min_in_ratio, nên một phần PG vẫn chờ.',[['adv',601],['adv',180]]],
+  ['Admin out nốt các OSD của pve2 và chờ backfill xong: 3 node còn lại giữ đủ 3 bản cho mọi PG.',[['outnode',1],['settle']]]]},
+ {id:'full',lab:'Cụm quá đầy',title:'Cụm quá đầy: mất node làm recovery kẹt',setup:{p:'p4',data:15.5},steps:[
+  ['Cụm 4 node với 15,5 TB dữ liệu: mỗi OSD khoảng 81%, chưa tới nearfull — nhìn qua vẫn ổn.',[]],
+  ['Mất pve2. Sau 10 phút Ceph phải dồn bản thứ 3 sang 3 node còn lại: mỗi node cần chứa 15,5 TB trên 14,4 TB. Không thể.',[['fail',1],['adv',601]]],
+  ['Backfill chạy tới khi OSD đích chạm backfillfull 90% rồi dừng: PG kẹt ở backfill_toofull, cụm không tự sạch lại.',[['settle']]],
+  ['Lối thoát: sửa pve2 (hoặc thêm ổ, thêm node). pve2 quay lại thì dữ liệu cân bằng về và cụm sạch.',[['up',1],['settle']]]]},
+ {id:'p3',lab:'Cụm 3 node',title:'Cụm 3 node: hỏng 1 ổ cũng có thể kẹt',setup:{p:'p3',data:5.5},steps:[
+  ['3 node × 4 ổ 1,92 TB, 3 bản sao, 5,5 TB dữ liệu. Mỗi node giữ đúng 1 bản của mọi PG, nên mỗi node chứa 5,5 TB trên 7,68 TB (72%).',[]],
+  ['Hỏng 1 ổ trên pve1. Bản của pve1 không thể chuyển sang node khác (ở đó đã có bản), nên 3 ổ còn lại của pve1 phải gánh 5,5 TB trên 5,76 TB — quá backfillfull. Recovery kẹt dù cả cụm mới dùng 72%.',[['failosd',0,0],['settle']]],
+  ['Thay ổ mới: dữ liệu cân bằng lại trong pve1, cụm sạch.',[['uposd',0,0],['settle']]],
+  ['Giờ tắt cả node pve2: không còn host thứ 3 để đặt bản, PG chạy 2/3 bản cho tới khi pve2 quay lại. Không có dữ liệu nào bị dồn đi.',[['fail',1],['settle']]]]},
+ {id:'noout',lab:'Bảo trì với noout',title:'Bảo trì node đúng cách với noout',setup:{p:'p4',data:10},steps:[
+  ['Cần reboot pve3 để cập nhật. Nếu cứ tắt, sau 10 phút Ceph sẽ out và chép hàng TB dữ liệu vô ích.',[]],
+  ['Bật cờ noout trước (ceph osd set noout), rồi tắt pve3.',[['noout',1],['fail',2]]],
+  ['30 phút trôi qua: OSD vẫn down nhưng không bị out, không có backfill. PG chạy degraded với 2 bản.',[['adv',1800]]],
+  ['pve3 bật lại: chỉ cần recovery theo log nên PG sạch gần như ngay. Cuối cùng tắt noout (ceph osd unset noout).',[['up',2],['noout',0]]]]},
+ {id:'drain',lab:'Rút ổ, thêm node',title:'Rút ổ và thêm node đúng cách',setup:{p:'p4',data:12},steps:[
+  ['Cụm 4 node × 8 ổ 1,8 TB, 12 TB dữ liệu. Cần tháo 1 ổ khỏi pve1. Cách đúng: đánh dấu out trước, chờ dữ liệu chuyển đi hết, rồi mới purge và tháo ổ.',[]],
+  ['Bấm “− ổ” trên pve1, tương đương ceph osd out osd.7. OSD vẫn chạy nên mọi PG vẫn đủ 3 bản (ô xanh nhạt: remapped, đang chép sang chỗ mới). Backfill bắt đầu ngay, không phải chờ 10 phút như khi ổ hỏng.',[['rmosd',0],['adv',120]]],
+  ['Backfill xong, osd.7 đã trống nên được purge. Suốt quá trình không PG nào thiếu bản — khác hẳn khi ổ hỏng. Nhưng xem kết luận: pve1 giờ nhỏ hơn các node khác, nếu mất pve2 thì pve1 phải giữ 12 TB trên 12,6 TB (95%). Bớt một ổ đã đủ làm cụm mất mức an toàn N+1.',[['settle']]],
+  ['Thêm node pve5 giống pve4: CRUSH dời một phần PG sang node mới, các node cũ nhẹ dần. Trong lúc chép, PG vẫn đủ bản.',[['addnode'],['adv',1200]]],
+  ['Cân bằng xong: 5 node chia đều dữ liệu và mức an toàn N+1 tăng lên.',[['settle']]]]},
+ {id:'fd',lab:'Failure domain = osd',title:'Sai lầm: failure domain là osd',setup:{p:'p4',data:10,fd:'osd'},steps:[
+  ['Pool đặt failure domain = osd: CRUSH chỉ cần 3 ổ khác nhau, có thể nằm chung một node.',[]],
+  ['Mất pve2. PG có 2 bản trên pve2 dừng I/O (đỏ); PG có cả 3 bản trên pve2 không còn bản nào (đen).',[['fail',1]]],
+  ['Sau 10 phút Ceph backfill được các PG còn nguồn, nhưng PG đen không có gì để chép: nếu pve2 hỏng hẳn, dữ liệu đó mất.',[['adv',601],['settle']]],
+  ['Bật lại pve2 thì dữ liệu quay về. Bài học: luôn dùng failure domain = host.',[['up',1],['settle']]]]}
+];
+
+/* ================= TRẠNG THÁI, FORM ================= */
+const clamp=(v,a,b)=>Math.min(b,Math.max(a,v));
+const num=(v,d)=>v!==''&&v!==null&&Number.isFinite(+v)?+v:d;
+let lastV=null,sliding=false,ptr=false;
+function fromPreset(id,extra){const p=PRESETS.find(q=>q.id===id)||PRESETS[1];const s={...DEF,growth:S?S.growth:DEF.growth,...JSON.parse(JSON.stringify(p)),...(extra||{})};delete s.id;delete s.lab;delete s.p;s.pre=p.id;return s;}
+function normalize(){
+  if(!PROT[S.prot])S.prot='r3';
+  const p=PROT[S.prot];
+  S.min=p.ec?clamp(Math.round(num(S.min,p.k+1)),p.k,p.k+p.m):clamp(Math.round(num(S.min,p.min)),1,p.n);
+  S.fd=S.fd==='osd'?'osd':'host';
+  S.near=clamp(num(S.near,.85),.5,.99);S.bf=clamp(num(S.bf,.9),S.near,.99);S.full=clamp(num(S.full,.95),S.bf,.99);
+  S.downOut=clamp(Math.round(num(S.downOut,600)),0,86400);S.minIn=clamp(num(S.minIn,.75),0,1.01);
+  S.pgs=[64,128,256].includes(+S.pgs)?+S.pgs:128;
+  if(!RATE[S.disk])S.disk='ssd';if(!NIC[S.net])S.net=10;
+  S.growth=clamp(num(S.growth,0),0,1000);
+  S.nodes=(Array.isArray(S.nodes)?S.nodes:[]).map(a=>(Array.isArray(a)?a:[]).map(v=>clamp(num(v,1),.05,100)).slice(0,24)).filter(a=>a.length).slice(0,12);
+  if(S.nodes.length<2)S.nodes=uni(3,4,1.92);
+  const O=osdList(S),mx=dmax(O.map(()=>true),S.full,S,O);
+  S.data=clamp(num(S.data,0),0,Math.max(0,mx));
+}
+function modeOf(a){const m=new Map();a.forEach(v=>m.set(v,(m.get(v)||0)+1));let b=a[0],c=0;m.forEach((n,v)=>{if(n>c){c=n;b=v;}});return b;}
+function syncForm(){
+  const v=(id,x)=>{const e=$(id);if(e)e.value=String(x);};
+  v('#f-nodes',S.nodes.length);v('#f-osd',modeOf(S.nodes.map(a=>a.length)));v('#f-tb',modeOf(S.nodes.flat()));v('#f-prot',S.prot);
+  const p=PROT[S.prot],lo=p.ec?p.k:1,hi=p.ec?p.k+p.m:p.n,df=p.ec?p.k+1:p.min;
+  $('#f-min').innerHTML=Array.from({length:hi-lo+1},(_,i)=>lo+i).map(m=>`<option value="${m}">${m}${m===df?' (mặc định)':''}</option>`).join('');
+  v('#f-min',S.min);v('#f-fd',S.fd);v('#f-near',S.near);v('#f-bf',S.bf);v('#f-full',S.full);v('#f-disk',S.disk);v('#f-net',S.net);v('#f-downout',S.downOut);v('#f-minin',S.minIn);v('#f-pgs',S.pgs);v('#growth',S.growth);
+  const O=osdList(S),mx=dmax(O.map(()=>true),S.full,S,O),d=$('#data');
+  d.max=String(Math.max(.01,+mx.toFixed(2)));d.step=String(mx>200?.5:mx>20?.05:.01);d.value=String(S.data);
+  document.querySelectorAll('[data-pre]').forEach(b=>b.setAttribute('aria-pressed',String(S.pre===b.dataset.pre)));
+}
+function persist(){try{localStorage.setItem('ceph-lab-1',JSON.stringify(S));}catch(e){}}
+function save(){try{H.push(JSON.stringify({S,R}));}catch(e){}if(H.length>60)H.shift();}
+function undo(){const s=H.pop();if(!s)return;const o=JSON.parse(s);S=o.S;R=o.R;R.play=false;selPG=-1;persist();syncForm();draw(true);}
+function structural(fn){save();play(false,false,true);scen=null;fn();delete S.pre;normalize();boot();log('INF','Cấu hình cụm thay đổi: mô phỏng bắt đầu lại ở trạng thái khoẻ');persist();syncForm();draw(true);}
+function soft(fn){
+  save();const D0=S.data;fn();normalize();
+  if(Math.abs(S.data-D0)>EPS){const D1=S.data;S.data=D0;setData(D1);}
+  R.cap=R.osd.map((o,i)=>Math.max(0,S.bf*o.tb-R.st0[i]));R.done=R.done.map((d,i)=>Math.min(d,R.need[i],R.cap[i]));
+  R.osd.forEach(o=>o.blk=false);updPG();persist();syncForm();autoplay();draw(true);
+}
+function heal(){save();play(false,false,true);const t=R.t,lg=R.log,sp=R.spd;boot();R.t=t;R.log=lg;R.spd=sp;log('INF','Đã sửa mọi sự cố: mọi OSD up/in, cụm về trạng thái khoẻ');scen=null;draw(true);}
+
+/* thêm, rút ổ và node trên cụm đang chạy (không dựng lại cụm) */
+const HELP='Bấm vào ô ổ để làm hỏng hoặc sửa; “+ ổ”, “− ổ” để thêm hoặc rút ổ';let noteT=0;
+function note(msg){log('WRN',msg);const h=$('#s-help');if(!h)return;h.textContent=msg;h.classList.add('note');clearTimeout(noteT);noteT=setTimeout(()=>{h.textContent=HELP;h.classList.remove('note');},8000);}
+function capOf(nodes){const s2={...S,nodes},O=osdList(s2);return dmax(O.map(()=>true),S.full,s2,O);}
+function fits(nodes){const c=capOf(nodes);if(c>=S.data-1e-6)return true;note(`Không rút được: các ổ còn lại chỉ chứa tối đa ${tbf(c)} trước khi chạm full ${pct(S.full)}, mà cụm đang có ${tbf(S.data)} dữ liệu. Thêm ổ hoặc giảm dữ liệu trước.`);return false;}
+const actOf=n=>R.osd.filter(o=>o.n===n&&!o.rm);
+function rmDisks(n,c=1){
+  const a=actOf(n);if(n>=S.nodes.length||!a.length)return false;
+  if(a.length-c<1){note(`${nm(n)} phải còn ít nhất 1 ổ. Muốn bỏ cả node thì giảm “Số node”.`);return false;}
+  const pick=[...a.filter(o=>!o.up).reverse(),...a.filter(o=>o.up).reverse()].slice(0,c); // ưu tiên rút ổ đã hỏng
+  const nodes=S.nodes.map(x=>x.slice());nodes[n]=a.filter(o=>!pick.includes(o)).map(o=>o.tb);
+  if(!fits(nodes))return false;
+  S.nodes=nodes;delete S.pre;
+  const ids=pick.map(o=>o.i);
+  log('INF',`ceph osd out ${osdTxt(ids)} — rút ${c} ổ khỏi ${nm(n)}: ${pick.every(o=>o.up)?'OSD vẫn chạy nên PG giữ đủ bản trong lúc backfill chuyển dữ liệu đi':'dữ liệu của ổ đã hỏng được tạo lại từ các bản còn lại'}`);
+  drainOsds(ids);return true;
+}
+function addDisks(n,c=1){
+  if(n>=S.nodes.length)return false;
+  c=Math.min(c,24-actOf(n).length);if(c<=0){note('Mỗi node tối đa 24 ổ trong mô phỏng này.');return false;}
+  const tb=S.nodes[n][S.nodes[n].length-1],tbs=Array(c).fill(tb);
+  S.nodes[n].push(...tbs);delete S.pre;
+  const ids=addOsds(n,tbs);
+  log('INF',`Thêm ${osdTxt(ids)} (${c} × ${nf(tb,2)} TB) vào ${nm(n)}: CRUSH tính lại, một phần PG chuyển sang ổ mới`);
+  return true;
+}
+function addNode(){
+  if(R.osd.some(o=>o.n>=S.nodes.length)){note('Đang rút node: chờ rút xong (hoặc bấm “Huỷ rút”) rồi hãy thêm node.');return false;}
+  if(S.nodes.length>=12){note('Mô phỏng này tối đa 12 node.');return false;}
+  const n=S.nodes.length,tpl=S.nodes[n-1].slice();S.nodes.push(tpl);delete S.pre;
+  const ids=addOsds(n,tpl);
+  log('INF',`Thêm host ${nm(n)} với ${osdTxt(ids)} (${tpl.length} × ${nf(tpl[0],2)} TB): CRUSH dời một phần PG sang node mới`);
+  return true;
+}
+function rmNode(){
+  if(S.nodes.length<=2){note('Cụm cần ít nhất 2 node.');return false;}
+  const n=S.nodes.length-1,nodes=S.nodes.slice(0,-1);
+  if(!fits(nodes))return false;
+  S.nodes=nodes;delete S.pre;
+  const ids=actOf(n).map(o=>o.i),P=pool();
+  log('INF',`Rút host ${nm(n)}: ceph osd out ${osdTxt(ids)} — dữ liệu chuyển sang các node còn lại trước khi tắt máy`);
+  if(S.fd==='host'&&nodes.length<P.N)log('WRN',`Chỉ còn ${nodes.length} host cho pool cần ${P.N}: PG sẽ chạy thiếu ${P.ec?'mảnh':'bản'} (undersized)`);
+  drainOsds(ids);return true;
+}
+function cancelRm(n){ // ceph osd in: huỷ rút, dữ liệu quay về theo CRUSH
+  const whole=n>=S.nodes.length,os=R.osd.filter(o=>o.rm&&(whole?o.n>=S.nodes.length:o.n===n));
+  if(!os.length)return false;
+  os.forEach(o=>{o.rm=false;o.in=true;o.blk=false;if(!o.up)o.dAt=R.t;});
+  S.nodes=[...new Set(R.osd.map(o=>o.n))].sort((a,b)=>a-b).map(k=>R.osd.filter(o=>o.n===k&&!o.rm).map(o=>o.tb)).filter(a=>a.length);delete S.pre;
+  log('INF',`ceph osd in ${osdTxt(os.map(o=>o.i))} — huỷ rút ổ, dữ liệu quay về theo CRUSH`);
+  newEpoch();return true;
+}
+function live(fn){save();scen=null;const b=JSON.stringify(S.nodes);if(fn()===false&&JSON.stringify(S.nodes)===b)H.pop();persist();syncForm();autoplay();draw(true);}
+
+/* ================= THỜI GIAN ================= */
+function autoSpd(){const nx=nextOut();if(nx!==null)return Math.max(20,S.downOut/6);if(rateOf().length)return clamp((R.eta0||eta())/8,30,50000);return 60;}
+function play(on,auto,quiet){R.play=on;R.auto=!!auto;lastTs=0;if(on&&!raf)raf=requestAnimationFrame(loop);if(!quiet)draw();}
+function autoplay(){if(busy()&&!R.play)play(true,true,true);}
+function loop(ts){
+  raf=0;if(!R.play)return;
+  const dt=lastTs?Math.min(.1,(ts-lastTs)/1000):0;lastTs=ts;
+  step(dt*(R.spd||autoSpd()));
+  if(R.auto&&!busy())R.play=false;
+  if(!R.play){draw();return;}
+  if(!ptr&&ts-lastDraw>90){lastDraw=ts;draw();}
+  raf=requestAnimationFrame(loop);
+}
+
+/* ================= KỊCH BẢN: CHẠY ================= */
+const nodeOsd=(n,j)=>R.osd.filter(o=>o.n===n)[j].i;
+function act([k,a,b]){
+  if(k==='fail')failNode(a);
+  else if(k==='up')upOsds(R.osd.filter(o=>o.n===a).map(o=>o.i));
+  else if(k==='failosd')failOsds([nodeOsd(a,b)]);
+  else if(k==='uposd')upOsds([nodeOsd(a,b)]);
+  else if(k==='outnode')outOsds(R.osd.filter(o=>o.n===a&&!o.up).map(o=>o.i));
+  else if(k==='adv')step(a);
+  else if(k==='settle')settle();
+  else if(k==='noout'){R.noout=!!a;R.osd.forEach(o=>o.blk=false);log('INF',`ceph osd ${a?'set':'unset'} noout`);}
+  else if(k==='rmosd')rmDisks(a,b||1);
+  else if(k==='addosd')addDisks(a,b||1);
+  else if(k==='addnode')addNode();
+  else if(k==='rmnode')rmNode();
+}
+function scenGo(k){
+  const sc=SC.find(s=>s.id===scen.id);k=clamp(k,0,sc.steps.length-1);scen.k=k;
+  play(false,false,true);S=fromPreset(sc.setup.p,sc.setup);normalize();boot();
+  for(let j=0;j<=k;j++){for(const a of sc.steps[j][1])act(a);draw();}
+  persist();syncForm();draw(true);
+}
+function scenView(){
+  document.querySelectorAll('[data-sc]').forEach(b=>b.setAttribute('aria-pressed',String(!!scen&&scen.id===b.dataset.sc)));
+  const box=$('#coach');document.body.classList.toggle('coaching',!!scen);
+  if(!scen){box.hidden=true;return;}
+  const sc=SC.find(s=>s.id===scen.id);box.hidden=false;
+  $('#scen-title').textContent=sc.title;$('#scen-n').textContent=`Bước ${scen.k+1}/${sc.steps.length}`;
+  $('#scen-steps').innerHTML=sc.steps.map((_,j)=>`<i class="${j<=scen.k?'on':''}"></i>`).join('');
+  $('#scen-text').textContent=sc.steps[scen.k][0];
+  $('#scen-v').textContent=lastV?`Kết quả: ${lastV.tag} — ${lastV.title}`:'';
+  $('#scen-prev').disabled=scen.k===0;
+  const last=scen.k>=sc.steps.length-1;$('#scen-next').textContent=last?'Xong':'Bước tiếp';
+}
+
+/* ================= SỰ KIỆN ================= */
+document.addEventListener('pointerdown',()=>ptr=true,true);
+['pointerup','pointercancel'].forEach(t=>document.addEventListener(t,()=>ptr=false,true));
+$('#presets').addEventListener('click',e=>{const b=e.target.closest('[data-pre]');if(!b)return;save();play(false,false,true);scen=null;S=fromPreset(b.dataset.pre);normalize();boot();persist();syncForm();draw(true);});
+$('#f-nodes').addEventListener('change',e=>{const n=clamp(Math.round(num(e.target.value,3)),2,12);live(()=>{
+  if(n<S.nodes.length&&!fits(S.nodes.slice(0,n)))return false;
+  let ok=true;while(ok&&S.nodes.length<n)ok=addNode();while(ok&&S.nodes.length>n)ok=rmNode();return ok;});});
+$('#f-osd').addEventListener('change',e=>{const k=clamp(Math.round(num(e.target.value,1)),1,24);live(()=>{
+  if(!fits(S.nodes.map(a=>a.length>k?a.slice(0,k):a.concat(Array(k-a.length).fill(a[a.length-1])))))return false;
+  let ok=true;S.nodes.forEach((a,n)=>{if(ok&&a.length<k)ok=addDisks(n,k-a.length);});S.nodes.forEach((a,n)=>{if(ok&&a.length>k)ok=rmDisks(n,a.length-k);});return ok;});});
+$('#f-tb').addEventListener('change',e=>{const t=clamp(num(e.target.value,1),.1,30);structural(()=>{S.nodes=S.nodes.map(a=>a.map(()=>t));});});
+$('#f-prot').addEventListener('change',e=>structural(()=>{S.prot=e.target.value;const p=PROT[S.prot];S.min=p.ec?p.k+1:p.min;}));
+$('#f-fd').addEventListener('change',e=>structural(()=>{S.fd=e.target.value;}));
+$('#f-pgs').addEventListener('change',e=>structural(()=>{S.pgs=+e.target.value;}));
+$('#f-min').addEventListener('change',e=>soft(()=>{S.min=+e.target.value;log('INF',`ceph osd pool set vm-pool min_size ${S.min}`);}));
+['near','bf','full'].forEach(k=>$('#f-'+k).addEventListener('change',e=>soft(()=>{S[k]=num(e.target.value,S[k]);})));
+$('#f-disk').addEventListener('change',e=>soft(()=>{S.disk=e.target.value;}));
+$('#f-net').addEventListener('change',e=>soft(()=>{S.net=+e.target.value;}));
+$('#f-downout').addEventListener('change',e=>soft(()=>{S.downOut=num(e.target.value,600);}));
+$('#f-minin').addEventListener('change',e=>soft(()=>{S.minIn=num(e.target.value,.75);}));
+$('#growth').addEventListener('input',e=>{const g=num(e.target.value,null);if(g!==null&&g>=0){S.growth=g;plan();}});
+$('#growth').addEventListener('change',()=>{persist();});
+$('#data').addEventListener('input',e=>{if(!sliding){save();sliding=true;}setData(num(e.target.value,S.data));updPG();draw(true);});
+$('#data').addEventListener('change',()=>{sliding=false;persist();autoplay();});
+$('#strips').addEventListener('click',e=>{
+  const b=e.target.closest('button');if(!b)return;
+  if(b.dataset.osd!==undefined){const i=+b.dataset.osd;save();if(R.osd[i].up)failOsds([i]);else upOsds([i]);autoplay();draw();return;}
+  const a=b.dataset.act,n=+b.dataset.n;if(!a)return;
+  if(a==='fail'){save();failNode(n);autoplay();draw();}
+  else if(a==='up'){save();upOsds(R.osd.filter(o=>o.n===n).map(o=>o.i));autoplay();draw();}
+  else if(a==='out'){save();outOsds(R.osd.filter(o=>o.n===n&&!o.up&&o.in).map(o=>o.i));autoplay();draw();}
+  else if(a==='addosd')live(()=>addDisks(n,1));
+  else if(a==='rmosd')live(()=>rmDisks(n,1));
+  else if(a==='addnode')live(()=>addNode());
+  else if(a==='cancelrm')live(()=>cancelRm(n));
+});
+$('#pgmap').addEventListener('click',e=>{const b=e.target.closest('[data-pg]');if(!b)return;const i=+b.dataset.pg;selPG=selPG===i?-1:i;draw();});
+$('#play').addEventListener('click',()=>play(!R.play,false));
+$('#speed').addEventListener('change',e=>{R.spd=+e.target.value;draw();});
+$('#adv').addEventListener('click',()=>{save();step(600);draw();});
+$('#settle').addEventListener('click',()=>{save();play(false,false,true);settle();draw();});
+$('#noout').addEventListener('change',e=>{save();act(['noout',e.target.checked?1:0]);autoplay();draw();});
+$('#heal').addEventListener('click',heal);
+$('#undo').addEventListener('click',undo);
+$('#to-scen').addEventListener('click',()=>$('#incident').scrollIntoView({behavior:matchMedia('(prefers-reduced-motion: reduce)').matches?'auto':'smooth'}));
+$('#scen-list').addEventListener('click',e=>{const b=e.target.closest('[data-sc]');if(!b)return;save();scen={id:b.dataset.sc,k:0};scenGo(0);$('#cluster').scrollIntoView({behavior:'auto'});});
+$('#scen-next').addEventListener('click',()=>{if(!scen)return;const sc=SC.find(s=>s.id===scen.id);if(scen.k>=sc.steps.length-1){scen=null;draw();}else scenGo(scen.k+1);});
+$('#scen-prev').addEventListener('click',()=>{if(scen)scenGo(scen.k-1);});
+$('#scen-stop').addEventListener('click',()=>{scen=null;draw();});
+document.addEventListener('keydown',e=>{
+  if(e.target.closest&&e.target.closest('input,select,textarea'))return;
+  if((e.ctrlKey||e.metaKey)&&e.key.toLowerCase()==='z'){e.preventDefault();undo();}
+  else if(scen&&e.key==='ArrowRight'){$('#scen-next').click();}
+  else if(scen&&e.key==='ArrowLeft'&&scen.k>0){$('#scen-prev').click();}
+});
+
+/* ================= KHỞI ĐỘNG ================= */
+function start(data){
+  let s=data&&data.S;
+  if(!s){try{s=JSON.parse(localStorage.getItem('ceph-lab-1')||'null');}catch(e){s=null;}}
+  S=s&&Array.isArray(s.nodes)?{...DEF,...s}:fromPreset('p4');
+  normalize();
+  $('#presets').innerHTML=PRESETS.map(p=>`<button class="chip" data-pre="${p.id}" aria-pressed="false">${p.lab}</button>`).join('');
+  $('#scen-list').innerHTML=SC.map(x=>`<button class="chip" data-sc="${x.id}" aria-pressed="false">${x.lab}</button>`).join('');
+  boot();syncForm();draw(true);
+  const ro=new ResizeObserver(()=>chart());ro.observe($('#chart'));
+}
+try{window.claude?.hot?.snapshot?.(()=>({S}));}catch(e){}
+if(window.claude?.hot?.ready)window.claude.hot.ready(start);else start(window.claude?.hot?.data??{});
+}
+</script>
+</body>
+</html>
